@@ -15,7 +15,7 @@ vi.mock("@/lib/gmailConnections.server", () => ({
 
 import {
   buildMime, companySlug, ContactSearchError, extractJob, heuristicExtract, isCompanyEmail, isExcludedContact, isOwnCompany, isWithin24h,
-  looksBlocked, parseLinkedInCards, processJob, resetAiCooldown, sendCountStart, sendGmail, sendPending, titleMatches, geminiJson,
+  hrInboxes, looksBlocked, parseLinkedInCards, processJob, resetAiCooldown, sendCountStart, sendGmail, sendPending, titleMatches, geminiJson,
 } from "@/lib/outreach.server";
 import { authenticateCronRequest } from "@/integrations/supabase/cron-auth";
 import { isAboveExperienceBand, isJobWithinExperiencePolicy, remainingQuota } from "@/lib/template";
@@ -176,19 +176,33 @@ describe("sending", () => {
 });
 
 describe("contact search failures are visible", () => {
-  it("throws a clear error instead of reporting 0 contacts", async () => {
+  const noProviders = () => {
     vi.stubEnv("FIRECRAWL_API_KEY", "");
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ Answer: [{ data: "mx" }] })));
     resolver = (c) => {
       if (c.table === "outreach_settings") return { data: { use_internal_emails: false, apollo_status: "invalid", apollo_error: "Apollo: insufficient credits (402)", snov_status: "unknown", hunter_status: "unknown" } };
       return { data: null };
     };
-    const db = fakeSupabase((c) => (c.table === "jobs" && c.ops.some((o) => o.method === "single") ? { data: { id: "j1", company: "Acme", company_domain: "acme.com" } } : {}));
+  };
+  const jobDb = () => fakeSupabase((c) => (c.table === "jobs" && c.ops.some((o) => o.method === "single") ? { data: { id: "j1", company: "Acme", company_domain: "acme.com", url: "manual:1" } } : {}));
+  it("throws a clear error instead of reporting 0 contacts when nothing at all can be found", async () => {
+    noProviders();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ Answer: [] }))); // domain has no mail server
+    const db = jobDb();
     await expect(processJob(db.client, "u1", "j1", settings)).rejects.toBeInstanceOf(ContactSearchError);
     const msg = JSON.stringify(db.calls.flatMap((c) => c.ops));
     expect(msg).toContain("Apollo: out of credits");
-    expect(msg).toContain("Firecrawl");
+    expect(msg).toContain("no mail (MX) records");
     expect(msg).toContain('"status":"failed"');
+  });
+  it("falls back to the company's HR inboxes (likely) when no person can be found", async () => {
+    noProviders();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ Answer: [{ data: "mx" }] })));
+    const db = jobDb();
+    expect(await processJob(db.client, "u1", "j1", settings)).toBe(3);
+    const ops = JSON.stringify(db.calls.flatMap((c) => c.ops));
+    expect(ops).toContain("careers@acme.com");
+    expect(ops).toContain('"email_status":"guessed"');
+    expect(ops).toContain('"status":"contacts_found"');
   });
 });
 
@@ -203,5 +217,13 @@ describe("cron authentication", () => {
     expect((await authenticateCronRequest(req("Bearer nope"), env))?.status).toBe(401);
     expect(await authenticateCronRequest(req("Bearer current-secret"), env)).toBeNull();
     expect(await authenticateCronRequest(req("Bearer old-secret"), env)).toBeNull();
+  });
+});
+
+
+describe("free HR inbox fallback", () => {
+  it("uses inboxes seen at the domain first, then careers/hr/recruitment", () => {
+    expect(hrInboxes("www.Acme.com", ["talent@acme.com", "john@acme.com", "hr@other.com"])).toEqual(["talent@acme.com", "careers@acme.com", "hr@acme.com"]);
+    expect(hrInboxes("acme.in")).toEqual(["careers@acme.in", "hr@acme.in", "recruitment@acme.in"]);
   });
 });

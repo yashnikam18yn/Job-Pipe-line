@@ -983,19 +983,19 @@ function listMailDomain(listed: { domain: string }[], fallback: string) {
   return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] ?? fallback;
 }
 
-async function findContactsAny(userId: string, domain: string, titles: string[], max: number, company = "") {
+async function findContactsAny(userId: string, domain: string, titles: string[], max: number, company = "", extraPeople: PersonName[] = []) {
   const listed = await internalContacts(userId, domain, company).catch(() => []);
   domain = listMailDomain(listed, domain);
   const admin = await adminDb();
   const { data: st } = await admin.from("outreach_settings").select("use_internal_emails").eq("user_id", userId).maybeSingle();
   // By default list emails only teach the company's email format; they're emailed directly only when the user turns that on.
-  if (!st?.use_internal_emails) return findContactsExternal(userId, domain, titles, max, company, listed.map((c) => c.email));
+  if (!st?.use_internal_emails) return findContactsExternal(userId, domain, titles, max, company, listed.map((c) => c.email), extraPeople);
   const own: ApolloMatch[] = listed.slice(0, max).map((c) => ({
     id: `internal:${c.email}`, name: c.name ?? "", first_name: c.name?.split(" ")[0] ?? "", title: c.title ?? "From your HR list",
     email: c.email, email_status: "listed",
   }));
   if (own.length >= max) return { people: own, problems: [] as string[] };
-  const rest = await findContactsExternal(userId, domain, titles, max - own.length, company, listed.map((c) => c.email));
+  const rest = await findContactsExternal(userId, domain, titles, max - own.length, company, listed.map((c) => c.email), extraPeople);
   return { people: [...own, ...rest.people.filter((r) => !own.some((o) => o.email === r.email?.toLowerCase()))], problems: rest.problems };
 }
 
@@ -1022,7 +1022,7 @@ export function contactSearchAdvice(problems: string[]): string {
   return tips.length ? ` Fix: ${tips.join(", ")}.` : "";
 }
 
-async function findContactsExternal(userId: string, domain: string, titles: string[], max: number, company: string, knownEmails: string[]) {
+async function findContactsExternal(userId: string, domain: string, titles: string[], max: number, company: string, knownEmails: string[], extraPeople: PersonName[] = []) {
   const admin = await adminDb();
   const { data: st } = await admin.from("outreach_settings").select("apollo_status, apollo_error, snov_status, snov_error, hunter_status, hunter_error").eq("user_id", userId).maybeSingle();
   const problems: string[] = [];
@@ -1047,7 +1047,7 @@ async function findContactsExternal(userId: string, domain: string, titles: stri
   const hf = (h ?? []).filter((c) => isCompanyEmail(c.email, domain));
   if (hf.length) return { people: hf, problems };
   // Free fallback: real HR/manager names from LinkedIn + the company's email format (learned from your list first).
-  const g = await guessContacts(domain, titles, max, company, knownEmails, userId);
+  const g = await guessContacts(domain, titles, max, company, knownEmails, userId, extraPeople);
   problems.push(...g.problems);
   return { people: g.people, problems };
 }
@@ -1069,7 +1069,7 @@ async function sentHistoryForDomain(userId: string, domain: string) {
   return data ?? [];
 }
 
-async function guessContacts(domain: string, titles: string[], max: number, company: string, knownEmails: string[] = [], userIdForGuess = ""): Promise<{ people: ApolloMatch[]; problems: string[] }> {
+async function guessContacts(domain: string, titles: string[], max: number, company: string, knownEmails: string[] = [], userIdForGuess = "", extraPeople: PersonName[] = []): Promise<{ people: ApolloMatch[]; problems: string[] }> {
   const problems: string[] = [];
   if (!(await domainHasMail(domain))) return { people: [], problems: [`${domain} has no mail (MX) records, so no likely emails were built`] };
   const { buildEmail, chooseFormat, learnFormats } = await import("./emailGuess");
@@ -1095,13 +1095,60 @@ async function guessContacts(domain: string, titles: string[], max: number, comp
     const parts = p.name.trim().split(/\s+/);
     return { first_name: parts[0] ?? "", last_name: parts.length > 1 ? parts[parts.length - 1]! : "", headline: p.title ?? "HR (from your list)", linkedin_url: p.linkedin_url };
   }).filter((p) => p.first_name && p.last_name);
-  for (const p of [...listedPeople, ...people]) {
+  // Recruiters who posted this company's jobs come first, then your uploaded HR names, then LinkedIn search.
+  for (const p of [...extraPeople, ...listedPeople, ...people]) {
     if (out.length >= max) break;
     const email = buildEmail(pattern, p.first_name, p.last_name, domain);
     if (!email || out.some((o) => o.email === email)) continue;
     out.push({ id: `guess:${email}`, name: `${p.first_name} ${p.last_name}`, first_name: p.first_name, title: p.headline, email, email_status: "guessed", linkedin_url: p.linkedin_url } as ApolloMatch);
   }
+  // Free last resort: the company's own HR inboxes on its real mail domain, so Find contacts never comes back empty.
+  if (out.length < 3) {
+    const bouncedBefore = new Set(history.filter((h) => h.delivery_status === "bounced").map((h) => h.email.toLowerCase()));
+    for (const email of hrInboxes(domain, [...knownEmails, ...examples])) {
+      if (out.length >= max) break;
+      if (bouncedBefore.has(email) || out.some((o) => o.email === email)) continue;
+      out.push({ id: `inbox:${email}`, name: "HR Team", first_name: "", title: "Company HR inbox (likely)", email, email_status: "guessed" } as ApolloMatch);
+    }
+  }
   return { people: out, problems };
+}
+
+/** Role inboxes HR teams commonly read. Ones already seen at this domain (your lists, public pages) come first. */
+export function hrInboxes(domain: string, seenEmails: string[] = [], limit = 3): string[] {
+  const d = domain.toLowerCase().replace(/^www\./, "");
+  const role = /^(careers?|hr|recruit(ment|ing|er|ers)?|talent(acquisition)?|ta|jobs|hiring|people|hrd)$/;
+  const seen = seenEmails.map((e) => e.toLowerCase()).filter((e) => e.endsWith(`@${d}`) && role.test(e.split("@")[0]!));
+  const defaults = ["careers", "hr", "recruitment"].map((l) => `${l}@${d}`);
+  return [...new Set([...seen, ...defaults])].slice(0, limit);
+}
+
+type PersonName = { first_name: string; last_name: string; headline: string; linkedin_url: string };
+
+/**
+ * Free, key-less real contacts: recruiters LinkedIn shows on public job pages ("Meet the hiring team").
+ * Reads this job plus a few other LinkedIn jobs you have at the same company. Read-only; stops on rate limits.
+ */
+export async function jobPosters(db: DB, userId: string, job: { id: string; url: string | null; company: string; company_domain: string | null }, max = 5): Promise<PersonName[]> {
+  const { parseJobPoster } = await import("./linkedinPoster");
+  const urls = new Set<string>();
+  if (job.url?.includes("linkedin.com/jobs/view")) urls.add(job.url);
+  let q = db.from("jobs").select("url").eq("user_id", userId).like("url", "%linkedin.com/jobs/view%").neq("id", job.id).order("created_at", { ascending: false }).limit(max * 2);
+  q = job.company_domain ? q.eq("company_domain", job.company_domain) : q.eq("company", job.company);
+  const { data: others } = await q;
+  for (const o of others ?? []) if (o.url && urls.size < max) urls.add(o.url);
+  const out: PersonName[] = [];
+  for (const url of urls) {
+    try {
+      const html = await fetchSearchText(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36", "Accept-Language": "en-US,en;q=0.9" } });
+      const p = parseJobPoster(html);
+      if (p && !out.some((x) => x.linkedin_url === p.linkedin_url)) out.push({ ...p, headline: "Hiring team — posted this job on LinkedIn" });
+    } catch (e) {
+      if (e instanceof SearchRequestError && e.status === 429) break; // LinkedIn asked us to slow down
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return out;
 }
 
 /** Never contact the current employer or an excluded company — by company name or email domain. */
@@ -1121,7 +1168,8 @@ export async function processJob(db: DB, userId: string, jobId: string, s: Setti
     return 0;
   }
   try {
-    const { people, problems } = await findContactsAny(userId, job.company_domain, s.target_titles, s.contacts_per_job, job.company);
+    const posters = await jobPosters(db, userId, job).catch(() => [] as PersonName[]);
+    const { people, problems } = await findContactsAny(userId, job.company_domain, s.target_titles, s.contacts_per_job, job.company, posters);
     const keep = people.filter((p) => p.email && !isExcludedContact({ company: p.organization?.name ?? job.company, email: p.email }, s.excluded_companies));
     if (!keep.length && problems.length) throw new ContactSearchError(`No HR names found for ${job.company} — ${[...new Set(problems)].join("; ")}.${contactSearchAdvice(problems)}`);
     let n = 0;
