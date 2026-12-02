@@ -15,7 +15,7 @@ vi.mock("@/lib/gmailConnections.server", () => ({
 
 import {
   buildMime, companySlug, ContactSearchError, extractJob, heuristicExtract, isCompanyEmail, isExcludedContact, isOwnCompany, isWithin24h,
-  hrInboxes, looksBlocked, parseLinkedInCards, processJob, resetAiCooldown, sendCountStart, sendGmail, sendPending, titleMatches, geminiJson,
+  hrInboxes, isPublicOrigin, looksBlocked, parseLinkedInCards, trackedHtml, processJob, resetAiCooldown, sendCountStart, sendGmail, sendPending, titleMatches, geminiJson,
 } from "@/lib/outreach.server";
 import { authenticateCronRequest } from "@/integrations/supabase/cron-auth";
 import { isAboveExperienceBand, isJobWithinExperiencePolicy, remainingQuota } from "@/lib/template";
@@ -225,5 +225,21 @@ describe("free HR inbox fallback", () => {
   it("uses inboxes seen at the domain first, then careers/hr/recruitment", () => {
     expect(hrInboxes("www.Acme.com", ["talent@acme.com", "john@acme.com", "hr@other.com"])).toEqual(["talent@acme.com", "careers@acme.com", "hr@acme.com"]);
     expect(hrInboxes("acme.in")).toEqual(["careers@acme.in", "hr@acme.in", "recruitment@acme.in"]);
+  });
+});
+
+
+describe("no broken links in outgoing emails", () => {
+  it("never adds the resume link or tracking pixel for localhost / private addresses", () => {
+    for (const o of ["http://localhost:8080", "https://localhost:8080", "http://127.0.0.1:8080", "https://192.168.1.5", "http://myapp.com"]) {
+      const html = trackedHtml("Hi", "c1", o, true);
+      expect(html).not.toContain("View my resume");
+      expect(html).not.toContain("/api/public/t/");
+    }
+  });
+  it("adds them only on a public https address", () => {
+    expect(isPublicOrigin("https://roleradar.example.com")).toBe(true);
+    const html = trackedHtml("Hi", "c1", "https://roleradar.example.com", true);
+    expect(html).toContain("https://roleradar.example.com/api/public/t/r/c1");
   });
 });

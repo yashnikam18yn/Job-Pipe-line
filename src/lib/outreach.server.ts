@@ -449,10 +449,25 @@ function htmlEscape(t: string) {
   return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** Plain-text body + HTML twin. With a tracking origin, the HTML gets an open pixel and a tracked "View my resume" link. */
+/** True only for an address recruiters can actually open (https, not localhost / a private network). */
+export function isPublicOrigin(origin: string | null | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return !(h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".test") || h === "[::1]"
+      || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h));
+  } catch { return false; }
+}
+
+/**
+ * Plain-text body + HTML twin. Only when the app runs on a public https address does the HTML get an open pixel and a
+ * tracked "View my resume" link — a localhost link in a recruiter's inbox would be broken (the resume is attached anyway).
+ */
 export function trackedHtml(body: string, contactId: string | null, origin: string | null, hasResume: boolean) {
   let html = `<div style="font-family:Arial,sans-serif;font-size:14px">${htmlEscape(body).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1">$1</a>').replace(/\n/g, "<br>")}`;
-  if (origin && contactId) {
+  if (origin && contactId && isPublicOrigin(origin)) {
     if (hasResume) html += `<p style="margin-top:12px"><a href="${origin}/api/public/t/r/${contactId}">View my resume</a></p>`;
     html += `<img src="${origin}/api/public/t/o/${contactId}" width="1" height="1" alt="">`;
   }

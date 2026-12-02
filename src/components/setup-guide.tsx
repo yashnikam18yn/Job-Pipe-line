@@ -55,7 +55,7 @@ export function SetupGuide() {
             <p>If a key expires or runs out of credits, its card shows the error — paste a new key there.</p>
           </Step>
           <Step id="resume" title="Upload your resume">
-            <p>Search & template → Upload PDF. It's attached to every email and also linked as a tracked “View my resume” link.</p>
+            <p>Search & template → Upload PDF. It's attached to every email. (A tracked “View my resume” link and open tracking are added only when the app runs on a public https website, never from localhost.)</p>
           </Step>
           <Step id="search" title="Check keywords, location, experience cap">
             <p>Separate roles with commas or new lines; multi-word roles stay together. Jobs older than 24 hours, senior titles and anything above your experience cap are skipped. Your employer is always excluded.</p>
