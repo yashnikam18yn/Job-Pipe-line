@@ -43,3 +43,65 @@ export function linkedinNote(firstName: string | null | undefined, company: stri
   const note = `${hi} I'm a Java backend engineer (2.5+ yrs, Dassault Systèmes) interested in opportunities at ${company ?? "your company"}${r}. Could I share my resume or be referred to the hiring team? Thanks!`;
   return note.slice(0, 300); // LinkedIn connection-note limit
 }
+
+/* ---------- Learning the real format from your own send history ---------- */
+
+export const PATTERN_ORDER: Pattern[] = ["first.last", "flast", "firstlast", "f.last", "first", "first_last", "firstl"];
+
+/** Which known format produced this address for this person (null when it matches none). */
+export function classifyLocal(email: string, first: string | null | undefined, last: string | null | undefined): Pattern | null {
+  const [local, domain] = email.toLowerCase().split("@");
+  if (!local || !domain || !first || !last) return null;
+  for (const p of PATTERN_ORDER) {
+    if (buildEmail(p, first, last, domain) === `${local}@${domain}`) return p;
+  }
+  return null;
+}
+
+/** "Priya R. Sharma" -> first "Priya", last "Sharma". */
+export function splitName(name: string | null | undefined, firstName?: string | null): { first: string; last: string } {
+  const parts = (name ?? "").trim().split(/\s+/).filter((w) => w.replace(/\./g, "").length > 1);
+  return { first: firstName?.trim() || parts[0] || "", last: parts.length > 1 ? parts[parts.length - 1]! : "" };
+}
+
+export type SentRow = { email: string; name?: string | null; first_name?: string | null; send_status: string; delivery_status?: string | null };
+export type FormatStats = Partial<Record<Pattern, { ok: number; bounced: number }>>;
+
+/** Per domain: how often each format was delivered without bouncing vs bounced. Only real sends count. */
+export function learnFormats(rows: SentRow[]): Record<string, FormatStats> {
+  const out: Record<string, FormatStats> = {};
+  for (const r of rows) {
+    if (r.send_status !== "sent") continue;
+    const domain = r.email.toLowerCase().split("@")[1];
+    if (!domain) continue;
+    const { first, last } = splitName(r.name, r.first_name);
+    const p = classifyLocal(r.email, first, last);
+    if (!p) continue;
+    const d = (out[domain] ??= {});
+    const s = (d[p] ??= { ok: 0, bounced: 0 });
+    if (r.delivery_status === "bounced") s.bounced++; else s.ok++;
+  }
+  return out;
+}
+
+export type FormatChoice = { pattern: Pattern; source: "history" | "examples" | "default"; ok: number; bounced: number };
+
+/**
+ * Best format for a domain: a format proven by your past sends wins; otherwise the format seen in public/list
+ * examples, unless that format already bounced here and never worked — then the next untried format.
+ */
+export function chooseFormat(stats: FormatStats | undefined, exampleEmails: string[], domain: string): FormatChoice {
+  const entries = Object.entries(stats ?? {}) as Array<[Pattern, { ok: number; bounced: number }]>;
+  const proven = entries
+    .map(([p, s]) => ({ p, s, score: s.ok - 3 * s.bounced }))
+    .filter((x) => x.s.ok > 0 && x.score > 0)
+    .sort((a, b) => b.score - a.score || b.s.ok - a.s.ok);
+  if (proven[0]) return { pattern: proven[0].p, source: "history", ok: proven[0].s.ok, bounced: proven[0].s.bounced };
+  // Avoid a format that never worked here, or that bounces more often than it gets through.
+  const failed = new Set(entries.filter(([, s]) => (s.bounced > 0 && s.ok === 0) || (s.bounced >= 2 && s.bounced > s.ok)).map(([p]) => p));
+  const hasExamples = exampleEmails.some((e) => e.toLowerCase().endsWith(`@${domain.toLowerCase()}`));
+  const fromExamples = inferPattern(exampleEmails, domain);
+  if (hasExamples && !failed.has(fromExamples)) return { pattern: fromExamples, source: "examples", ok: 0, bounced: 0 };
+  const next = PATTERN_ORDER.find((p) => !failed.has(p)) ?? "first.last";
+  return { pattern: next, source: "default", ok: 0, bounced: 0 };
+}

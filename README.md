@@ -133,6 +133,16 @@ redirect URLs to the real domain.
    `--old-user-id` keeps only your own rows — your Lovable export also contains a second account, which must not be imported into yours. `app_user_connections` is not imported (tokens were encrypted with Lovable's key).
 4. In the app: re-upload the resume, set the From email, **Connect my Gmail**, re-check keys.
 
+## 10. Finding jobs and real contacts
+
+- **Company career sites** (Search & template → Company career sites): paste Greenhouse, Lever, Ashby or Workday
+  links, or click **Find career sites for my companies** to auto-detect Greenhouse/Lever/Ashby boards for companies
+  in your jobs and HR lists. Every Find jobs / scheduled run pulls jobs posted in the last 24 h that match your
+  keywords and location. Free, no API key. Workday boards can't be auto-detected — paste the link from the
+  company's careers page (e.g. `https://acme.wd5.myworkdayjobs.com/External`).
+- **Email format learning**: when the app has to guess an email ("likely"), it first looks at your own past sends
+  to that company — a format that got through is reused; a format that bounced more than it delivered is avoided.
+
 ## 8. Local tools
 
 - `tools/linkedin-local` — Python stdlib LinkedIn fetcher for when LinkedIn blocks the server. Reads the Supabase

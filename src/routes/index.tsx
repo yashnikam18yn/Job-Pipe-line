@@ -2,6 +2,7 @@ import { naukriLocalZipBase64 } from "@/assets/naukriLocalZip";
 import { linkedinLocalZipBase64 } from "@/assets/linkedinLocalZip";
 import { GmailConnectionCard } from "@/components/gmail-connection-card";
 import { ConfirmButton } from "@/components/confirm-button";
+import { CareerBoardsSettings } from "@/components/career-boards-settings";
 import { linkedinNote, buildEmail, type Pattern } from "@/lib/emailGuess";
 import { contactSummary } from "@/lib/contactSummary";
 import { JobKeywordsInput } from "@/components/job-keywords-input";
@@ -428,7 +429,7 @@ function Dashboard() {
         <TabsContent value="jobs" className="mt-4 space-y-4">
           <div className="card-elevated flex flex-wrap items-center justify-between gap-3 p-5">
             <div>
-              <p className="label-mono">LinkedIn + Naukri · last 24 hours</p>
+              <p className="label-mono">LinkedIn + Naukri + company career sites · last 24 hours</p>
               <p className="mt-1 text-sm text-muted-foreground">Pulls fresh postings for your keywords and location. Doesn't email anyone.</p>
               {(busy === "find" || busy === "run") && (
                 <p className="mt-2 flex items-center gap-2 text-sm text-primary"><Loader2 className="size-3.5 animate-spin" /> Still searching… {liveNew} new job{liveNew === 1 ? "" : "s"} shown so far</p>
@@ -619,6 +620,12 @@ function Dashboard() {
 
         <TabsContent value="settings" className="mt-4">
           <GmailConnectionCard senderEmail={settings.sender_email} onChanged={async () => { await load(); refreshPreflight(); }} />
+          <div className="mt-4" />
+          <CareerBoardsSettings value={settings.career_boards ?? []} onSave={async (career_boards) => {
+            const { error } = await supabase.from("outreach_settings").update({ career_boards }).eq("user_id", settings.user_id);
+            if (error) throw new Error(error.message);
+            await load();
+          }} />
           <div className="mt-4" />
           <ApolloKeyCard onChanged={load} status={{ status: settings.apollo_status, error: settings.apollo_error, checkedAt: settings.apollo_checked_at }} />
           <div className="mt-4" />

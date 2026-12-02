@@ -358,3 +358,43 @@ export const gmailSenderInfoFn = createServerFn({ method: "POST" })
     const m = await import("./outreach.server");
     return { email: await m.gmailSenderEmail(context.userId) };
   });
+
+/**
+ * Looks for public Greenhouse / Lever / Ashby job boards for companies you already track (jobs + HR lists).
+ * Read-only probing; nothing is saved — the dashboard lets you add the ones you want.
+ */
+export const detectCareerBoardsFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const m = await import("./outreach.server");
+    const counts = new Map<string, number>();
+    const add = (c: string | null | undefined, n = 1) => { const k = (c ?? "").trim(); if (k) counts.set(k, (counts.get(k) ?? 0) + n); };
+    const { data: jobs } = await context.supabase.from("jobs").select("company").order("created_at", { ascending: false }).limit(1000);
+    for (const j of jobs ?? []) add(j.company);
+    const { data: listed } = await context.supabase.from("internal_contacts").select("company").limit(2000);
+    for (const l of listed ?? []) add(l.company, 3); // companies from your own HR lists matter more
+    const s = await m.getSettings(context.supabase, context.userId);
+    const companies = [...counts.entries()].filter(([c]) => !m.isOwnCompany(c, null, s.excluded_companies)).sort((a, b) => b[1] - a[1]).slice(0, 60).map(([c]) => c);
+    const probe = async (url: string) => {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(6000), headers: { Accept: "application/json" } });
+        if (!r.ok) { await r.body?.cancel(); return null; }
+        return await r.json();
+      } catch { return null; }
+    };
+    const found: Array<{ company: string; board: string; provider: string; openJobs: number; boardName?: string }> = [];
+    for (let i = 0; i < companies.length; i += 8) {
+      await Promise.all(companies.slice(i, i + 8).map(async (company) => {
+        const slugs = [...new Set([m.companySlug(company), company.toLowerCase().replace(/[^a-z0-9]/g, "")])].filter((x) => x.length >= 2);
+        for (const slug of slugs) {
+          const gh = await probe(`https://boards-api.greenhouse.io/v1/boards/${slug}/jobs`);
+          if (gh?.jobs) { found.push({ company, board: `https://boards.greenhouse.io/${slug}`, provider: "Greenhouse", openJobs: gh.jobs.length }); return; }
+          const lv = await probe(`https://api.lever.co/v0/postings/${slug}?mode=json`);
+          if (Array.isArray(lv) && lv.length) { found.push({ company, board: `https://jobs.lever.co/${slug}`, provider: "Lever", openJobs: lv.length }); return; }
+          const ab = await probe(`https://api.ashbyhq.com/posting-api/job-board/${slug}`);
+          if (ab?.jobs) { found.push({ company, board: `https://jobs.ashbyhq.com/${slug}`, provider: "Ashby", openJobs: ab.jobs.length }); return; }
+        }
+      }));
+    }
+    return { checked: companies.length, found: found.sort((a, b) => b.openJobs - a.openJobs) };
+  });

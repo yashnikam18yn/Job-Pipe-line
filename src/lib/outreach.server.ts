@@ -183,7 +183,7 @@ export async function directFetch(url: string): Promise<string> {
     .replace(/\s+/g, " ");
 }
 
-export type FoundJob = { url: string; title?: string | undefined; company?: string | undefined; location?: string | undefined; description?: string | undefined; posted_at?: string | undefined };
+export type FoundJob = { url: string; title?: string | undefined; company?: string | undefined; location?: string | undefined; description?: string | undefined; posted_at?: string | undefined; source?: string | undefined };
 
 /** Parses LinkedIn's public job-search cards (same listings you see on linkedin.com/jobs). */
 export function parseLinkedInCards(html: string): FoundJob[] {
@@ -286,6 +286,47 @@ export async function naukriJobs(keywords: string, location: string, warnings: s
     warnings.push(`Naukri could not complete the search for “${keywords}” (${detail}); LinkedIn results are kept.`);
     return [];
   }
+}
+
+/** Jobs from company career sites (Greenhouse / Lever / Ashby / Workday). Read-only, retried, never silent. */
+export async function careerBoardJobs(boardsRaw: readonly string[], keywords: string, location: string, warnings: string[] = []): Promise<FoundJob[]> {
+  const { parseBoard, boardApi, parseBoardJobs, filterBoardJobs } = await import("./careerBoards");
+  const { parseJobKeywords } = await import("./jobKeywords");
+  const words = parseJobKeywords(keywords);
+  const out: FoundJob[] = [];
+  let checked = 0;
+  for (const raw of boardsRaw) {
+    const b = parseBoard(raw);
+    if (!b) { warnings.push(`Career site not recognised: “${raw}” (supported: Greenhouse, Lever, Ashby, Workday).`); continue; }
+    try {
+      let all: Awaited<ReturnType<typeof parseBoardJobs>> = [];
+      if (b.provider === "workday") {
+        // Workday only returns the top results, so search each keyword.
+        for (const w of words) {
+          const api = boardApi(b);
+          const body = JSON.stringify({ appliedFacets: {}, limit: 20, offset: 0, searchText: w });
+          all.push(...parseBoardJobs(b, JSON.parse(await fetchSearchText(api.url, { ...api.init, body }))));
+        }
+      } else {
+        const api = boardApi(b);
+        let company: string | undefined;
+        if (b.provider === "greenhouse") {
+          company = await fetchSearchText(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(b.token)}`, {}).then((t) => JSON.parse(t).name as string | undefined).catch(() => undefined);
+        }
+        all = parseBoardJobs(b, JSON.parse(await fetchSearchText(api.url, api.init ?? {})), company);
+      }
+      checked++;
+      for (const j of filterBoardJobs(all, words, location)) {
+        out.push({ url: j.url, title: j.title, company: j.company, location: j.location, posted_at: j.postedAt ?? undefined, source: "careers",
+          description: `${j.title} at ${j.company}, ${j.location}. ${j.description ?? ""}`.trim() });
+      }
+    } catch (e) {
+      const status = e instanceof SearchRequestError ? e.status : null;
+      warnings.push(status === 404 ? `Career site “${raw}” was not found (404) — check the link.` : `Career site “${raw}” could not be read${status ? ` (${status})` : ""}; other sources kept.`);
+    }
+  }
+  if (boardsRaw.length) warnings.unshift(`Company career sites: checked ${checked}/${boardsRaw.length}, ${out.length} fresh matching jobs.`);
+  return out;
 }
 
 export async function searchJobs(keywords: string, location: string, warnings: string[] = [], onBatch?: (fresh: FoundJob[]) => Promise<void>) {
@@ -576,8 +617,13 @@ export async function fetchDailyJobs(db: DB, userId: string, s: Settings, log: s
     const r = await saveFoundJobs(db, userId, batch, s);
     added += r.added; already += r.already;
   });
-  log.push(`Retrieved ${results.filter((r) => r.url.includes("linkedin.com")).length} LinkedIn and ${results.filter((r) => r.url.includes("naukri.com")).length} Naukri listings`);
-  if (!results.length && warnings.length) log.push("No listings retrieved — see the warnings below (this is not a successful empty search).");
+  const boards = await careerBoardJobs(s.career_boards ?? [], s.keywords, s.location, warnings);
+  if (boards.length) {
+    const r = await saveFoundJobs(db, userId, boards, s);
+    added += r.added; already += r.already;
+  }
+  log.push(`Retrieved ${results.filter((r) => r.url.includes("linkedin.com")).length} LinkedIn, ${results.filter((r) => r.url.includes("naukri.com")).length} Naukri and ${boards.length} company career-site listings`);
+  if (!results.length && !boards.length && warnings.length) log.push("No listings retrieved — see the warnings below (this is not a successful empty search).");
   log.push(...new Set(warnings));
   log.push(`${already} listings already saved`);
   return added;
@@ -614,7 +660,7 @@ async function saveFoundJobs(db: DB, userId: string, results: FoundJob[], s: Set
             company,
             company_domain: ex.domain,
             description: r.description ?? null,
-            source: r.url.includes("naukri") ? "naukri" : "linkedin",
+            source: r.source ?? (r.url.includes("naukri") ? "naukri" : "linkedin"),
             posted_at: r.posted_at ?? null,
           });
           if (!error) added++;
@@ -994,10 +1040,19 @@ async function domainHasMail(domain: string) {
   } catch { return true; }
 }
 
+/** Past sends to this exact domain (name + delivery result) — used to learn the company's real email format. */
+async function sentHistoryForDomain(userId: string, domain: string) {
+  if (!userId) return [];
+  const d = domain.toLowerCase().replace(/^www\./, "");
+  const { data } = await (await adminDb()).from("contacts").select("email, name, first_name, send_status, delivery_status")
+    .eq("user_id", userId).eq("send_status", "sent").ilike("email", `%@${d}`).limit(500);
+  return data ?? [];
+}
+
 async function guessContacts(domain: string, titles: string[], max: number, company: string, knownEmails: string[] = [], userIdForGuess = ""): Promise<{ people: ApolloMatch[]; problems: string[] }> {
   const problems: string[] = [];
   if (!(await domainHasMail(domain))) return { people: [], problems: [`${domain} has no mail (MX) records, so no likely emails were built`] };
-  const { inferPattern, buildEmail } = await import("./emailGuess");
+  const { buildEmail, chooseFormat, learnFormats } = await import("./emailGuess");
   const [people, examples] = await Promise.all([
     company
       ? linkedinPeople(company, titles).catch((e) => { problems.push(`LinkedIn people search: ${(e as Error).message}`); return [] as Awaited<ReturnType<typeof linkedinPeople>>; })
@@ -1006,7 +1061,10 @@ async function guessContacts(domain: string, titles: string[], max: number, comp
       .then((list) => JSON.stringify(list).match(new RegExp(`[a-z0-9._-]+@${domain.replace(/\./g, "\\.")}`, "gi")) ?? [])
       .catch(() => [] as string[]),
   ]);
-  const pattern = inferPattern([...knownEmails, ...examples], domain);
+  // Your own send history beats public examples: use the format that got through here, avoid ones that bounced.
+  const history = await sentHistoryForDomain(userIdForGuess, domain);
+  const choice = chooseFormat(learnFormats(history)[domain.toLowerCase()], [...knownEmails, ...examples], domain);
+  const pattern = choice.pattern;
   const out: ApolloMatch[] = [];
   // HR people from the user's uploaded PDF list (names, no emails) come first — these work even when searches fail.
   const d = domain.toLowerCase().replace(/^www\./, "");

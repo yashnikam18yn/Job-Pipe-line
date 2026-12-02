@@ -465,6 +465,7 @@ export type Database = {
           user_id: string
           max_experience_years: number
           excluded_companies: string[]
+          career_boards: string[]
           applicant_name: string | null
           career_mode: string | null
           applicant_skills: string | null
@@ -498,6 +499,7 @@ export type Database = {
           user_id: string
           max_experience_years?: number
           excluded_companies?: string[]
+          career_boards?: string[]
           applicant_name?: string | null
           career_mode?: string | null
           applicant_skills?: string | null
@@ -531,6 +533,7 @@ export type Database = {
           user_id?: string
           max_experience_years?: number
           excluded_companies?: string[]
+          career_boards?: string[]
           applicant_name?: string | null
           career_mode?: string | null
           applicant_skills?: string | null
