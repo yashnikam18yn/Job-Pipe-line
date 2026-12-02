@@ -12,7 +12,8 @@ export const addJobFn = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     const m = await import("./outreach.server");
-    const id = await m.addJob(context.supabase, context.userId, data);
+    const s = await m.getSettings(context.supabase, context.userId);
+    const id = await m.addJob(context.supabase, context.userId, data, "manual", s);
     return { id };
   });
 
@@ -33,11 +34,10 @@ export const sendPendingFn = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     const m = await import("./outreach.server");
     const s = await m.getSettings(context.supabase, context.userId);
-    const { count } = await context.supabase.from("contacts").select("id", { count: "exact", head: true })
-      .eq("user_id", context.userId).eq("send_status", "sent").gte("sent_at", m.sendCountStart(s as { daily_reset_at?: string | null }));
+    const count = await m.sentTodayCount(context.supabase, context.userId, s);
     const sent = await m.sendPending(context.supabase, context.userId, s, 50, await reqOrigin(), data.company);
-    const capReached = !data.company && (count ?? 0) >= s.daily_limit;
-    return { sent, capReached, sentToday: count ?? 0, dailyLimit: s.daily_limit };
+    const capReached = !data.company && count >= s.daily_limit;
+    return { sent, capReached, sentToday: count, dailyLimit: s.daily_limit };
   });
 
 export const resetDailyLimitFn = createServerFn({ method: "POST" })
@@ -150,18 +150,71 @@ export const approveAllFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/**
+ * Sends a test of the real email (template + resume) ONLY to the server-verified Gmail address of the caller.
+ * The browser never chooses the recipient. A history row is inserted BEFORE sending, then marked accepted/failed.
+ * "Accepted" means Gmail accepted it for sending — not that it was delivered.
+ */
 export const testSendFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((i: unknown) =>
-    z.object({ subject: z.string().min(1).max(300), body: z.string().min(1).max(10000), to: z.string().email().optional() }).parse(i),
+    z.object({ contactId: z.string().uuid().optional(), subject: z.string().min(1).max(300).optional(), body: z.string().min(1).max(10000).optional() }).parse(i ?? {}),
   )
   .handler(async ({ data, context }) => {
     const m = await import("./outreach.server");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const s = await m.getSettings(context.supabase, context.userId);
-    const to = data.to ?? (context.claims as { email?: string }).email;
-    if (!to) throw new Error("No email address to send the test to");
-    await m.sendGmail(to, `[TEST] ${data.subject}`, data.body, await m.loadResume(s), null, s.sender_email);
-    return { to };
+    // 1. Preflight: profile + scope + sender. Recipient = the verified profile address.
+    const to = await m.requireGmailPreflight(context.userId, s.sender_email);
+    // 2. Compose with the real template (or the edited review card text).
+    let subject = data.subject;
+    let body = data.body;
+    if (!subject || !body) {
+      let contact: any = null;
+      if (data.contactId) {
+        const { data: c } = await context.supabase.from("contacts").select("*, jobs(title, url, company)").eq("id", data.contactId).maybeSingle();
+        contact = c;
+      }
+      if (!contact) {
+        const { data: job } = await context.supabase.from("jobs").select("title, url, company").order("created_at", { ascending: false }).limit(1).maybeSingle();
+        contact = { first_name: null, name: "", company: job?.company ?? null, title: null, custom_subject: null, custom_body: null, jobs: job ?? null };
+      }
+      const e = m.composeEmail(s, contact);
+      subject = subject ?? e.subject;
+      body = body ?? e.body;
+    }
+    // 3. History row first. If it cannot be saved we stop here (and never retry a send because of history).
+    const { data: hist, error: histErr } = await supabaseAdmin.from("gmail_test_history")
+      .insert({ user_id: context.userId, recipient: to, status: "pending", detail: `[TEST] ${subject}`.slice(0, 300) }).select("id").single();
+    if (histErr || !hist) throw new Error(`Test not sent: could not record test history (${histErr?.message ?? "unknown"}).`);
+    try {
+      const r = await m.sendGmail(context.userId, to, to, `[TEST] ${subject}`, body, await m.loadResume(s), m.trackedHtml(body, null, null, false));
+      await supabaseAdmin.from("gmail_test_history").update({ status: "accepted", completed_at: new Date().toISOString(), detail: `Accepted by Gmail (message ${r?.id ?? "?"})` }).eq("id", hist.id)
+        .then(() => {}, (e: unknown) => console.error("test history update", e));
+      return { to, status: "accepted" as const };
+    } catch (e) {
+      await supabaseAdmin.from("gmail_test_history").update({ status: "failed", completed_at: new Date().toISOString(), detail: String((e as Error).message).slice(0, 500) }).eq("id", hist.id)
+        .then(() => {}, (err: unknown) => console.error("test history update", err));
+      throw e;
+    }
+  });
+
+export const gmailTestHistoryFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { data, error } = await context.supabase.from("gmail_test_history").select("*").order("attempted_at", { ascending: false }).limit(20);
+    if (error) throw new Error(error.message);
+    return data ?? [];
+  });
+
+/** Read-only Gmail preflight for the dashboard banner. */
+export const gmailSendingAuthorizationFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const m = await import("./outreach.server");
+    const g = await import("./gmailConnections.server");
+    const s = await m.getSettings(context.supabase, context.userId);
+    return await g.gmailPreflight(context.userId, s.sender_email);
   });
 
 export const hunterKeyInfoFn = createServerFn({ method: "POST" })
@@ -264,7 +317,10 @@ export const snovBalanceFn = createServerFn({ method: "POST" })
     return { balance: Number.isFinite(b) ? b : null };
   });
 
+/** Public origin for tracking links: APP_ORIGIN when set, else the request origin. */
 async function reqOrigin() {
+  const configured = process.env["APP_ORIGIN"]?.replace(/\/+$/, "");
+  if (configured) return configured;
   const { getRequest } = await import("@tanstack/react-start/server");
   try { return new URL(getRequest().url).origin; } catch { return null; }
 }
@@ -298,7 +354,7 @@ export const deleteApprovedFn = createServerFn({ method: "POST" })
 
 export const gmailSenderInfoFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .handler(async () => {
+  .handler(async ({ context }) => {
     const m = await import("./outreach.server");
-    return { email: await m.gmailSenderEmail() };
+    return { email: await m.gmailSenderEmail(context.userId) };
   });

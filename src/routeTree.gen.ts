@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AuthRouteImport } from './routes/auth'
 import { Route as ApiPublicJobsDailyRunRouteImport } from './routes/api/public/jobs/daily-run'
+import { Route as ApiPublicOauthGmailReturnRouteImport } from './routes/api/public/oauth/gmail/return'
 import { Route as ApiPublicTOIdRouteImport } from './routes/api/public/t/o/$id'
 import { Route as ApiPublicTRIdRouteImport } from './routes/api/public/t/r/$id'
 
@@ -30,6 +31,12 @@ const ApiPublicJobsDailyRunRoute = ApiPublicJobsDailyRunRouteImport.update({
   path: '/api/public/jobs/daily-run',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPublicOauthGmailReturnRoute =
+  ApiPublicOauthGmailReturnRouteImport.update({
+    id: '/api/public/oauth/gmail/return',
+    path: '/api/public/oauth/gmail/return',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiPublicTOIdRoute = ApiPublicTOIdRouteImport.update({
   id: '/api/public/t/o/$id',
   path: '/api/public/t/o/$id',
@@ -45,6 +52,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/auth': typeof AuthRoute
   '/api/public/jobs/daily-run': typeof ApiPublicJobsDailyRunRoute
+  '/api/public/oauth/gmail/return': typeof ApiPublicOauthGmailReturnRoute
   '/api/public/t/o/$id': typeof ApiPublicTOIdRoute
   '/api/public/t/r/$id': typeof ApiPublicTRIdRoute
 }
@@ -52,6 +60,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/auth': typeof AuthRoute
   '/api/public/jobs/daily-run': typeof ApiPublicJobsDailyRunRoute
+  '/api/public/oauth/gmail/return': typeof ApiPublicOauthGmailReturnRoute
   '/api/public/t/o/$id': typeof ApiPublicTOIdRoute
   '/api/public/t/r/$id': typeof ApiPublicTRIdRoute
 }
@@ -60,6 +69,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/auth': typeof AuthRoute
   '/api/public/jobs/daily-run': typeof ApiPublicJobsDailyRunRoute
+  '/api/public/oauth/gmail/return': typeof ApiPublicOauthGmailReturnRoute
   '/api/public/t/o/$id': typeof ApiPublicTOIdRoute
   '/api/public/t/r/$id': typeof ApiPublicTRIdRoute
 }
@@ -69,6 +79,7 @@ export interface FileRouteTypes {
     | '/'
     | '/auth'
     | '/api/public/jobs/daily-run'
+    | '/api/public/oauth/gmail/return'
     | '/api/public/t/o/$id'
     | '/api/public/t/r/$id'
   fileRoutesByTo: FileRoutesByTo
@@ -76,6 +87,7 @@ export interface FileRouteTypes {
     | '/'
     | '/auth'
     | '/api/public/jobs/daily-run'
+    | '/api/public/oauth/gmail/return'
     | '/api/public/t/o/$id'
     | '/api/public/t/r/$id'
   id:
@@ -83,6 +95,7 @@ export interface FileRouteTypes {
     | '/'
     | '/auth'
     | '/api/public/jobs/daily-run'
+    | '/api/public/oauth/gmail/return'
     | '/api/public/t/o/$id'
     | '/api/public/t/r/$id'
   fileRoutesById: FileRoutesById
@@ -91,6 +104,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AuthRoute: typeof AuthRoute
   ApiPublicJobsDailyRunRoute: typeof ApiPublicJobsDailyRunRoute
+  ApiPublicOauthGmailReturnRoute: typeof ApiPublicOauthGmailReturnRoute
   ApiPublicTOIdRoute: typeof ApiPublicTOIdRoute
   ApiPublicTRIdRoute: typeof ApiPublicTRIdRoute
 }
@@ -118,6 +132,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicJobsDailyRunRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/oauth/gmail/return': {
+      id: '/api/public/oauth/gmail/return'
+      path: '/api/public/oauth/gmail/return'
+      fullPath: '/api/public/oauth/gmail/return'
+      preLoaderRoute: typeof ApiPublicOauthGmailReturnRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/t/o/$id': {
       id: '/api/public/t/o/$id'
       path: '/api/public/t/o/$id'
@@ -139,6 +160,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AuthRoute: AuthRoute,
   ApiPublicJobsDailyRunRoute: ApiPublicJobsDailyRunRoute,
+  ApiPublicOauthGmailReturnRoute: ApiPublicOauthGmailReturnRoute,
   ApiPublicTOIdRoute: ApiPublicTOIdRoute,
   ApiPublicTRIdRoute: ApiPublicTRIdRoute,
 }

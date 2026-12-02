@@ -1,1 +1,0 @@
-ALTER TABLE public.outreach_settings ADD COLUMN IF NOT EXISTS use_internal_emails boolean NOT NULL DEFAULT false;

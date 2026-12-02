@@ -60,10 +60,9 @@ describe("LinkedIn search failures", () => {
     expect(log).toHaveLength(2);
   });
   it("retains LinkedIn jobs and reports Naukri failures independently", async () => {
-    vi.stubEnv("LOVABLE_API_KEY", "test-only");
     vi.stubEnv("FIRECRAWL_API_KEY", "test-only");
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
-      if (String(url).includes("connector-gateway")) return new Response(null, { status: 503 });
+      if (String(url).includes("api.firecrawl.dev")) return new Response(null, { status: 503 });
       return new Response(String(url).includes("start=0") ? card("5 hours ago") : "");
     });
     try {
@@ -75,7 +74,6 @@ describe("LinkedIn search failures", () => {
     } finally { vi.unstubAllEnvs(); }
   });
   it("retains Naukri jobs when LinkedIn remains rate limited", async () => {
-    vi.stubEnv("LOVABLE_API_KEY", "test-only");
     vi.stubEnv("FIRECRAWL_API_KEY", "test-only");
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       if (String(url).includes("linkedin.com")) return new Response(null, { status: 429 });
@@ -85,8 +83,10 @@ describe("LinkedIn search failures", () => {
       const log: string[] = [];
       const result = searchJobs("Java", "India", log);
       await vi.runAllTimersAsync();
-      expect(await result).toEqual([expect.objectContaining({ url: "https://naukri.com/job-listings/java-acme" })]);
-      expect(log).toEqual([expect.stringContaining("temporarily limited")]);
+      // Naukri results are kept; the LinkedIn limit is reported and the Firecrawl backup is tried (and reported).
+      expect(await result).toEqual(expect.arrayContaining([expect.objectContaining({ url: "https://naukri.com/job-listings/java-acme" })]));
+      expect(log[0]).toContain("temporarily limited");
+      expect(log.some((l) => /Firecrawl backup/.test(l))).toBe(true);
     } finally { vi.unstubAllEnvs(); }
   });
 });

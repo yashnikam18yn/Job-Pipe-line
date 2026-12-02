@@ -14,6 +14,162 @@ export type Database = {
   }
   public: {
     Tables: {
+      app_user_connections: {
+        Row: {
+          id: string
+          user_id: string
+          connector_id: string
+          connection_key_ciphertext: string | null
+          email: string | null
+          scopes: string | null
+          status: string
+          last_error: string | null
+          checked_at: string | null
+          created_at: string
+          updated_at: string
+        }
+        Insert: {
+          id?: string
+          user_id: string
+          connector_id?: string
+          connection_key_ciphertext?: string | null
+          email?: string | null
+          scopes?: string | null
+          status?: string
+          last_error?: string | null
+          checked_at?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          user_id?: string
+          connector_id?: string
+          connection_key_ciphertext?: string | null
+          email?: string | null
+          scopes?: string | null
+          status?: string
+          last_error?: string | null
+          checked_at?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      gmail_oauth_states: {
+        Row: {
+          state: string
+          user_id: string
+          origin: string
+          code_verifier: string
+          created_at: string
+        }
+        Insert: {
+          state: string
+          user_id: string
+          origin: string
+          code_verifier: string
+          created_at?: string
+        }
+        Update: {
+          state?: string
+          user_id?: string
+          origin?: string
+          code_verifier?: string
+          created_at?: string
+        }
+        Relationships: []
+      }
+      gmail_status_managers: {
+        Row: {
+          user_id: string
+          created_at: string
+        }
+        Insert: {
+          user_id: string
+          created_at?: string
+        }
+        Update: {
+          user_id?: string
+          created_at?: string
+        }
+        Relationships: []
+      }
+      gmail_test_history: {
+        Row: {
+          id: string
+          user_id: string
+          attempted_at: string
+          completed_at: string | null
+          recipient: string | null
+          status: string
+          detail: string | null
+        }
+        Insert: {
+          id?: string
+          user_id: string
+          attempted_at?: string
+          completed_at?: string | null
+          recipient?: string | null
+          status?: string
+          detail?: string | null
+        }
+        Update: {
+          id?: string
+          user_id?: string
+          attempted_at?: string
+          completed_at?: string | null
+          recipient?: string | null
+          status?: string
+          detail?: string | null
+        }
+        Relationships: []
+      }
+      walkin_updates: {
+        Row: {
+          id: string
+          user_id: string
+          source_url: string | null
+          title: string | null
+          details: string | null
+          event_date: string | null
+          venue: string | null
+          eligibility: string | null
+          public_emails: string[]
+          registration_url: string | null
+          posted_at: string | null
+          created_at: string
+        }
+        Insert: {
+          id?: string
+          user_id: string
+          source_url?: string | null
+          title?: string | null
+          details?: string | null
+          event_date?: string | null
+          venue?: string | null
+          eligibility?: string | null
+          public_emails?: string[]
+          registration_url?: string | null
+          posted_at?: string | null
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          user_id?: string
+          source_url?: string | null
+          title?: string | null
+          details?: string | null
+          event_date?: string | null
+          venue?: string | null
+          eligibility?: string | null
+          public_emails?: string[]
+          registration_url?: string | null
+          posted_at?: string | null
+          created_at?: string
+        }
+        Relationships: []
+      }
       apollo_keys: {
         Row: {
           api_key: string
@@ -307,6 +463,12 @@ export type Database = {
           updated_at: string
           use_internal_emails: boolean
           user_id: string
+          max_experience_years: number
+          excluded_companies: string[]
+          applicant_name: string | null
+          career_mode: string | null
+          applicant_skills: string | null
+          walkins_enabled: boolean
         }
         Insert: {
           apollo_checked_at?: string | null
@@ -334,6 +496,12 @@ export type Database = {
           updated_at?: string
           use_internal_emails?: boolean
           user_id: string
+          max_experience_years?: number
+          excluded_companies?: string[]
+          applicant_name?: string | null
+          career_mode?: string | null
+          applicant_skills?: string | null
+          walkins_enabled?: boolean
         }
         Update: {
           apollo_checked_at?: string | null
@@ -361,6 +529,12 @@ export type Database = {
           updated_at?: string
           use_internal_emails?: boolean
           user_id?: string
+          max_experience_years?: number
+          excluded_companies?: string[]
+          applicant_name?: string | null
+          career_mode?: string | null
+          applicant_skills?: string | null
+          walkins_enabled?: boolean
         }
         Relationships: []
       }

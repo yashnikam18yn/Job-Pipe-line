@@ -44,7 +44,7 @@ export function SenderEmailSettings({ value, onSave }: { value: string | null; o
       {connected && <p className="break-all text-xs text-muted-foreground">Connected Gmail: {connected}</p>}
       {mismatch && <p role="status" className="text-sm text-destructive">Sending paused until Gmail is connected as {value}.</p>}
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
-      <p className="text-xs text-muted-foreground">To switch accounts, save the new address, then ask Lovable to reconnect Gmail with that Google account. Changing this address does not change your dashboard sign-in.</p>
+      <p className="text-xs text-muted-foreground">To switch accounts, save the new address, then click Reconnect Gmail below and sign in with that Google account. Changing this address does not change your dashboard sign-in.</p>
     </section>
   );
 }

@@ -1,9 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Check, Copy, ExternalLink } from "lucide-react";
-import { toast } from "sonner";
-
-const PUBLISHED_URL = "https://role-radar-outreach.lovable.app";
+import { Check } from "lucide-react";
 
 const GUIDE_KEY = "setup-guide-checked";
 type GuideState = Record<string, boolean>;
@@ -18,7 +14,7 @@ function Step({ id, title, children }: { id: string; title: string; children: Re
   const toggle = () => {
     const next = { ...loadChecks(), [id]: !done };
     setDone(!done);
-    localStorage.setItem(GUIDE_KEY, JSON.stringify(next));
+    try { localStorage.setItem(GUIDE_KEY, JSON.stringify(next)); } catch { /* private mode */ }
   };
   return (
     <li className="flex gap-3">
@@ -38,73 +34,61 @@ function Step({ id, title, children }: { id: string; title: string; children: Re
 }
 
 export function SetupGuide() {
-  const [copied, setCopied] = useState(false);
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <section className="card-elevated space-y-4 p-5">
         <div>
-          <p className="label-mono">Use it from another laptop</p>
-          <p className="mt-1 text-sm text-muted-foreground">Everything lives in the cloud — jobs, contacts, settings, resume. Sign in and it's all there, including what you left half-finished.</p>
+          <p className="label-mono">Set up (once)</p>
+          <p className="mt-1 text-sm text-muted-foreground">Everything lives in your own Supabase project — jobs, contacts, settings and resume — so any laptop sees the same data after you sign in.</p>
         </div>
         <ol className="space-y-4">
-          <Step id="laptop-url" title="Open the published app">
-            <p>
-              <a href={PUBLISHED_URL} target="_blank" rel="noreferrer" className="text-primary hover:underline">{PUBLISHED_URL}</a>
-            </p>
-            <Button
-              size="sm"
-              variant="outline"
-              className="mt-2"
-              onClick={async () => {
-                try { await navigator.clipboard.writeText(PUBLISHED_URL); setCopied(true); setTimeout(() => setCopied(false), 2000); toast.success("Link copied"); }
-                catch { toast.error("Couldn't copy — select the link and copy it"); }
-              }}
-            >
-              {copied ? <Check /> : <Copy />} {copied ? "Copied" : "Copy link"}
-            </Button>
-            <p>Works on any laptop's browser — Chrome, Edge, Firefox. No install needed.</p>
+          <Step id="gmail" title="Connect your own Gmail">
+            <p>Search & template → <b>Connect my Gmail</b>. Allow every permission (read for bounce checks, send for outreach). Emails only ever go out from your own Gmail.</p>
+            <p>If Google shows <span className="font-mono">redirect_uri_mismatch</span>, open the Gmail connection diagnostic, copy the redirect URI shown there and add it in Google Cloud Console → Credentials → your OAuth client.</p>
+            <p>While the OAuth consent screen is in “Testing”, add your Gmail as a test user. Google expires test refresh tokens after 7 days — reconnect when the dashboard says “reconnect required”.</p>
           </Step>
-          <Step id="laptop-signin" title="Sign in with the same email you use here">
-            <p>Use the same account as this dashboard. If you forgot the password, use "Forgot password" on the sign-in page — a reset link arrives by email.</p>
+          <Step id="sender" title="Set the From email">
+            <p>It must match the connected Gmail. If it doesn't, sending pauses until you reconnect as that address — nothing is sent from the wrong account.</p>
           </Step>
-          <Step id="laptop-check" title="Check your data came across">
-            <p>Open the Jobs and Review queue tabs — you should see your existing jobs and contacts. If anything looks empty, wait a few seconds and refresh once.</p>
+          <Step id="keys" title="Add contact-finder keys (optional)">
+            <p>Apollo (only verified emails kept), Snov.io (free, Gmail sign-up OK) and Hunter are tried in that order. Without keys, the app builds “likely” emails from public LinkedIn names + the company's email format.</p>
+            <p>If a key expires or runs out of credits, its card shows the error — paste a new key there.</p>
           </Step>
-          <Step id="laptop-note" title="Know what stays on this laptop">
-            <p>The download-able Naukri local tool only runs on the computer where you installed it. Everything else works from any laptop. Sending, tracking, and settings are shared, so don't run "Send waiting emails" on two laptops at the same time — approve and send from one place to keep counts clean.</p>
+          <Step id="resume" title="Upload your resume">
+            <p>Search & template → Upload PDF. It's attached to every email and also linked as a tracked “View my resume” link.</p>
+          </Step>
+          <Step id="search" title="Check keywords, location, experience cap">
+            <p>Separate roles with commas or new lines; multi-word roles stay together. Jobs older than 24 hours, senior titles and anything above your experience cap are skipped. Your employer is always excluded.</p>
           </Step>
         </ol>
       </section>
 
       <section className="card-elevated space-y-4 p-5">
         <div>
-          <p className="label-mono">Connect your GitHub account</p>
-          <p className="mt-1 text-sm text-muted-foreground">This is done in the Lovable editor, not inside this dashboard. It creates a private repo and keeps it in sync automatically.</p>
+          <p className="label-mono">Daily flow</p>
         </div>
         <ol className="space-y-4">
-          <Step id="gh-settings" title="Open Project settings → Git">
-            <p>In the Lovable editor (where you type requests), open <b>Project settings</b> → <b>Git</b>. You can also use the + menu next to the chat box → Project → GitHub.</p>
+          <Step id="find" title="Find jobs, then find contacts">
+            <p><b>Find jobs</b> only searches — it never emails. Jobs appear as each keyword finishes. <b>Find all contacts</b> works through new jobs one by one and survives a refresh.</p>
+            <p>If LinkedIn blocks the server, the run log says so and a Firecrawl backup search is used. The free local LinkedIn tool (Jobs tab) searches from your own computer instead.</p>
           </Step>
-          <Step id="gh-connect" title="Connect GitHub">
-            <p>Click <b>Connect GitHub</b>. Lovable signs you in to GitHub and creates a new <b>private</b> repository — it can't link a repo that already exists. Authorize when asked.</p>
+          <Step id="review" title="Review and approve">
+            <p>Edit subject and body, check “likely” emails, then Approve. Use <b>Send template test to me</b> — it goes only to your connected Gmail with the real template and resume.</p>
           </Step>
-          <Step id="gh-sync" title="Let it sync">
-            <p>After connecting, every change made here is committed to the repo automatically. To get the code on another laptop: sign in to GitHub, open the repo, and clone or download it as a ZIP.</p>
+          <Step id="send" title="Send">
+            <p>Send one company at a time from Contacts & emails, or <b>Send all waiting emails</b>. The daily limit is a safety cap; <b>Reset daily limit</b> restarts the count.</p>
           </Step>
-          <Step id="gh-clone" title="Clone on another laptop (optional)">
-            <p><span className="font-mono text-xs">{"git clone <repo URL>"}</span> then run it locally with <span className="font-mono text-xs">npm install && npm run dev</span>. The published link above is enough for daily use — cloning is only if you want the raw code.</p>
+          <Step id="track" title="Track results">
+            <p>The Sent tab shows bounces (read from your Gmail), opens and resume-link clicks. No bounce is not proof of delivery.</p>
+          </Step>
+          <Step id="auto" title="Automatic hourly run (optional)">
+            <p>Turn on “Run automatically”. The scheduler calls the app hourly; each call does one small step (find jobs, then one job's contacts, then a few approved sends).</p>
+          </Step>
+          <Step id="naukri" title="Naukri profile reminders">
+            <p>Morning (8–12 IST) and evening (21–23 IST) reminders live in the Naukri tab. The optional local Naukri helper runs only on your computer.</p>
           </Step>
         </ol>
-        <p className="text-xs text-muted-foreground">Both the published link and GitHub stay in sync with each other — no conflict. If Lovable ever says the repo and the app have diverged, merge the newest <span className="font-mono">lovable-sync</span> branch into the main branch on GitHub.</p>
       </section>
     </div>
-  );
-}
-
-export function GuideLink() {
-  return (
-    <a href={PUBLISHED_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
-      <ExternalLink className="size-3" /> published app
-    </a>
   );
 }

@@ -1,1 +1,6 @@
-project_id = "bzmzcunccfndwqqoxjpd"
+# Supabase CLI config. Set project_id to your own project ref (Dashboard → Project settings → General).
+project_id = "role-radar-outreach"
+
+[auth]
+site_url = "http://localhost:8080"
+additional_redirect_urls = ["http://localhost:8080/auth"]

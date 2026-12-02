@@ -67,14 +67,28 @@ export function maxYearsMentioned(text?: string | null): number {
   return max;
 }
 
-/** Combined check: senior title, or the posting asks for more than 5 years. */
-export function isAboveExperienceBand(title?: string | null, text?: string | null): boolean {
-  return isSeniorRole(title) || maxYearsMentioned(text) > 5;
+/** Combined check: senior title, or the posting asks for more than `maxYears` (default 5) years. */
+export function isAboveExperienceBand(title?: string | null, text?: string | null, maxYears = 5): boolean {
+  const cap = Number.isFinite(maxYears) && maxYears > 0 ? maxYears : 5;
+  return isSeniorRole(title) || maxYearsMentioned(text) > cap;
 }
 
 /** Manual additions are intentional; only discovered jobs use the experience band. */
-export function isJobWithinExperiencePolicy(source: string | null | undefined, title?: string | null, text?: string | null): boolean {
-  return source === "manual" || !isAboveExperienceBand(title, text);
+export function isJobWithinExperiencePolicy(source: string | null | undefined, title?: string | null, text?: string | null, maxYears = 5): boolean {
+  return source === "manual" || !isAboveExperienceBand(title, text, maxYears);
+}
+
+/** Yash's current employer and its brands — never listed or emailed. */
+const OWN_COMPANY = /dassault|3ds\.com|\b3dexperience\b|solidworks|\bcatia\b|\bbiovia\b|\bsimulia\b|\bmedidata\b|\benovia\b/i;
+
+/** True for the current employer, or any company the user listed in excluded_companies (case-insensitive substring). */
+export function isExcludedCompany(company?: string | null, domain?: string | null, excluded: readonly string[] = []): boolean {
+  const t = `${company ?? ""} ${domain ?? ""}`.toLowerCase();
+  if (OWN_COMPANY.test(t)) return true;
+  return excluded.some((x) => {
+    const k = x.trim().toLowerCase();
+    return k.length >= 2 && t.includes(k);
+  });
 }
 
 /** Replaces {{var}} placeholders. Unknown/missing vars fall back to sensible defaults. */

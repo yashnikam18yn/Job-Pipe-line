@@ -1,2 +1,0 @@
-ALTER TABLE public.outreach_settings ALTER COLUMN contacts_per_job SET DEFAULT 15, ALTER COLUMN daily_limit SET DEFAULT 100;
-UPDATE public.outreach_settings SET contacts_per_job = 15, daily_limit = GREATEST(daily_limit, 100);

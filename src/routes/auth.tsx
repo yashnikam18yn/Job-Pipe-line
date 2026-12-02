@@ -1,84 +1,105 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { lovable } from "@/integrations/lovable/index";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/auth")({
   head: () => ({
     meta: [
-      { title: "Sign in — Outreach Autopilot" },
-      { name: "description", content: "Sign in to run your daily job outreach on autopilot." },
-      { property: "og:title", content: "Sign in — Outreach Autopilot" },
-      { property: "og:description", content: "Sign in to run your daily job outreach on autopilot." },
-      { property: "og:type", content: "website" },
-      { name: "twitter:card", content: "summary_large_image" },
+      { title: "Sign in — Role Radar Outreach" },
+      { name: "description", content: "Sign in to your personal job outreach dashboard." },
     ],
   }),
   component: AuthPage,
 });
 
+type Mode = "in" | "up" | "forgot" | "reset";
+
 function AuthPage() {
   const nav = useNavigate();
-  const [mode, setMode] = useState<"in" | "up">("in");
+  const [mode, setMode] = useState<Mode>("in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => data.session && nav({ to: "/" }));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => s && nav({ to: "/" }));
+    // A password-reset link lands here with a recovery session; show the "new password" form instead of redirecting.
+    const recovering = typeof window !== "undefined" && /type=recovery/.test(window.location.hash + window.location.search);
+    if (recovering) setMode("reset");
+    supabase.auth.getSession().then(({ data }) => { if (data.session && !recovering) nav({ to: "/" }); });
+    const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
+      if (event === "PASSWORD_RECOVERY") { setMode("reset"); return; }
+      if (s && event === "SIGNED_IN" && !recovering) nav({ to: "/" });
+    });
     return () => sub.subscription.unsubscribe();
   }, [nav]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    const { error } =
-      mode === "in"
-        ? await supabase.auth.signInWithPassword({ email, password })
-        : await supabase.auth.signUp({ email, password, options: { emailRedirectTo: window.location.origin } });
-    setBusy(false);
-    if (error) {
-      toast.error(error.message);
-      return;
+    try {
+      if (mode === "in") {
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      } else if (mode === "up") {
+        const { error } = await supabase.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}/auth` } });
+        if (error) throw error;
+        toast.success("Check your inbox to confirm your email.");
+      } else if (mode === "forgot") {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: `${window.location.origin}/auth` });
+        if (error) throw error;
+        toast.success("If that account exists, a reset link is on its way.");
+        setMode("in");
+      } else {
+        const { error } = await supabase.auth.updateUser({ password });
+        if (error) throw error;
+        toast.success("Password updated");
+        nav({ to: "/" });
+      }
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setBusy(false);
     }
-    if (mode === "up") toast.success("Check your inbox to confirm your email.");
-    return;
   }
 
-  async function google() {
-    const r = await lovable.auth.signInWithOAuth("google", { redirect_uri: window.location.origin });
-    if (r.error) toast.error(String(r.error.message ?? r.error));
-  }
+  const heading = { in: "Welcome back", up: "Create account", forgot: "Reset your password", reset: "Choose a new password" }[mode];
+  const cta = { in: "Sign in", up: "Sign up", forgot: "Send reset link", reset: "Save new password" }[mode];
 
   return (
     <main className="flex min-h-screen items-center justify-center px-4">
       <div className="card-elevated w-full max-w-sm p-8">
-        <p className="label-mono">Outreach Autopilot</p>
-        <h1 className="mt-2 text-2xl font-semibold">{mode === "in" ? "Welcome back" : "Create account"}</h1>
+        <p className="label-mono">Role Radar Outreach</p>
+        <h1 className="mt-2 text-2xl font-semibold">{heading}</h1>
         <form onSubmit={submit} className="mt-6 space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="email">Email</Label>
-            <Input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="pw">Password</Label>
-            <Input id="pw" type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} />
-          </div>
+          {mode !== "reset" && (
+            <div className="space-y-1.5">
+              <Label htmlFor="email">Email</Label>
+              <Input id="email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+            </div>
+          )}
+          {mode !== "forgot" && (
+            <div className="space-y-1.5">
+              <Label htmlFor="pw">{mode === "reset" ? "New password" : "Password"}</Label>
+              <Input id="pw" type="password" autoComplete={mode === "in" ? "current-password" : "new-password"} required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} />
+            </div>
+          )}
           <Button type="submit" className="w-full" disabled={busy}>
-            {mode === "in" ? "Sign in" : "Sign up"}
+            {busy && <Loader2 className="animate-spin" />} {cta}
           </Button>
         </form>
-        <Button variant="outline" className="mt-3 w-full" onClick={google}>
-          Continue with Google
-        </Button>
-        <button className="mt-4 w-full text-sm text-muted-foreground hover:text-foreground" onClick={() => setMode(mode === "in" ? "up" : "in")}>
-          {mode === "in" ? "No account? Sign up" : "Have an account? Sign in"}
-        </button>
+        <div className="mt-4 flex flex-col gap-2 text-sm">
+          {mode === "in" && <button className="text-muted-foreground hover:text-foreground" onClick={() => setMode("forgot")}>Forgot password?</button>}
+          {mode !== "reset" && (
+            <button className="text-muted-foreground hover:text-foreground" onClick={() => setMode(mode === "in" ? "up" : "in")}>
+              {mode === "in" ? "No account? Sign up" : "Have an account? Sign in"}
+            </button>
+          )}
+        </div>
       </div>
     </main>
   );

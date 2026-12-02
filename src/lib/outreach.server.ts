@@ -1,73 +1,168 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { searchEachKeyword } from "./jobKeywords";
-import { resolveSenderEmail } from "./senderEmail";
 import { fetchSearchText, SearchRequestError } from "./searchRetry";
-import { containsEmailAddress, isAboveExperienceBand, isJobWithinExperiencePolicy, parsePostedAt, remainingQuota, renderTemplate, sendableStatuses, timeAgo } from "./template";
+import { containsEmailAddress, isAboveExperienceBand, isExcludedCompany, isJobWithinExperiencePolicy, parsePostedAt, remainingQuota, renderTemplate, sendableStatuses, timeAgo } from "./template";
 
 type DB = SupabaseClient<Database>;
 type Settings = Database["public"]["Tables"]["outreach_settings"]["Row"];
 
-const GW = "https://connector-gateway.lovable.dev";
+/* ---------- Firecrawl (direct REST API) ---------- */
+const FIRECRAWL = "https://api.firecrawl.dev";
 
-function keys(name: string) {
-  const lov = process.env["LOVABLE_API_KEY"];
-  const conn = process.env[name];
-  if (!lov || !conn) throw new Error(`${name} / LOVABLE_API_KEY not configured`);
-  return { lov, conn };
+export class FirecrawlError extends Error {
+  constructor(public status: number | null, message: string) { super(message); }
 }
 
-async function gw(connector: string, envKey: string, path: string, init: RequestInit & { json?: unknown } = {}) {
-  const { lov, conn } = keys(envKey);
-  const res = await fetch(`${GW}/${connector}${path}`, {
-    method: init.method ?? "POST",
-    headers: {
-      Authorization: `Bearer ${lov}`,
-      "X-Connection-Api-Key": conn,
-      "Content-Type": "application/json",
-    },
-    body: init.json !== undefined ? JSON.stringify(init.json) : null,
+function firecrawlKey() {
+  const key = process.env["FIRECRAWL_API_KEY"];
+  if (!key) throw new FirecrawlError(null, "FIRECRAWL_API_KEY is not set on the server — Naukri search, LinkedIn backup search and people search are unavailable.");
+  return key;
+}
+
+export function firecrawlMessage(status: number, body: string) {
+  if (status === 402) return "Firecrawl is out of credits (402) — top up or wait for the monthly reset.";
+  if (status === 401 || status === 403) return `Firecrawl rejected the API key (${status}). Check FIRECRAWL_API_KEY.`;
+  if (status === 429) return "Firecrawl rate limit reached (429) — retry in a minute.";
+  return `Firecrawl ${status}: ${body.slice(0, 200)}`;
+}
+
+/** Single (non-retried) Firecrawl call. */
+export async function firecrawl(path: string, json: unknown): Promise<any> {
+  const res = await fetch(`${FIRECRAWL}${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${firecrawlKey()}`, "Content-Type": "application/json" },
+    body: JSON.stringify(json),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`${connector} ${res.status}: ${text.slice(0, 300)}`);
+  if (!res.ok) throw new FirecrawlError(res.status, firecrawlMessage(res.status, text));
   return text ? JSON.parse(text) : {};
 }
 
-/* ---------- AI extraction ---------- */
-async function aiJson<T>(prompt: string): Promise<T> {
-  const lov = process.env["LOVABLE_API_KEY"];
-  if (!lov) throw new Error("LOVABLE_API_KEY not configured");
-  const res = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${lov}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "google/gemini-3-flash-preview",
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: "You extract structured data and reply with JSON only." },
-        { role: "user", content: prompt },
-      ],
-    }),
-  });
-  if (!res.ok) throw new Error(`AI ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = await res.json();
-  const content: string = data.choices?.[0]?.message?.content ?? "{}";
-  return JSON.parse(content.replace(/^```json|```$/g, "").trim()) as T;
+/** Read-only Firecrawl search with the shared bounded retry helper. */
+async function firecrawlSearch(json: unknown, onRetry?: () => void): Promise<Array<{ url?: string; title?: string; description?: string }>> {
+  let text: string;
+  try {
+    text = await fetchSearchText(`${FIRECRAWL}/v2/search`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${firecrawlKey()}`, "Content-Type": "application/json" },
+      body: JSON.stringify(json),
+    }, onRetry);
+  } catch (e) {
+    if (e instanceof SearchRequestError && e.status) throw new FirecrawlError(e.status, firecrawlMessage(e.status, ""));
+    throw e;
+  }
+  const r = JSON.parse(text);
+  return r.data?.web ?? (Array.isArray(r.data) ? r.data : []);
 }
 
+/* ---------- Optional AI extraction (Google Gemini) with a non-AI fallback ---------- */
 type Extracted = { title: string; company: string; domain: string | null; is_job: boolean };
 
-export async function extractJob(text: string, url?: string | null): Promise<Extracted> {
-  return aiJson<Extracted>(
-    `From this job posting, return JSON {"title": job title, "company": hiring company name (not LinkedIn/Naukri), "domain": the company's main website domain like "acme.com" (best guess, or null), "is_job": true if this is a single job posting}.\nURL: ${url ?? "n/a"}\n\n${text.slice(0, 6000)}`,
-  );
+let aiCooldownUntil = 0;
+export function resetAiCooldown() { aiCooldownUntil = 0; }
+
+/** Calls Gemini directly. Returns null (never throws) when the key is missing, invalid, expired, rate limited or failing. */
+export async function geminiJson<T>(prompt: string, env: Record<string, string | undefined> = process.env): Promise<T | null> {
+  const key = env["GEMINI_API_KEY"];
+  if (!key || Date.now() < aiCooldownUntil) return null;
+  const model = env["GEMINI_MODEL"] || "gemini-2.5-flash";
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0 },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      // Rate limited or bad key: stop calling Gemini for a while and use the fallback.
+      if (res.status === 429) aiCooldownUntil = Date.now() + 5 * 60_000;
+      else if ([400, 401, 403].includes(res.status)) aiCooldownUntil = Date.now() + 60 * 60_000;
+      await res.body?.cancel();
+      return null;
+    }
+    const data = await res.json();
+    const content: string = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text ?? "").join("") ?? "";
+    if (!content.trim()) return null;
+    return JSON.parse(content.replace(/^```json|```$/g, "").trim()) as T;
+  } catch {
+    return null;
+  }
 }
 
-/* ---------- Firecrawl ---------- */
+const PORTALS = /\b(linkedin|naukri|indeed|glassdoor|monster|foundit|instahyre|cutshort|wellfound|angel\.co|iimjobs|hirist|shine)\b/i;
+
+/** Non-AI extraction: reads "Role at Company" / "Company: X" style text and guesses the company domain. */
+export function heuristicExtract(text: string, url?: string | null): Extracted {
+  const t = text.replace(/\r/g, "");
+  const field = (re: RegExp) => t.match(re)?.[1]?.trim().replace(/\s+/g, " ") ?? "";
+  let company = field(/^\s*company\s*[:\-–]\s*(.+)$/im) || field(/^\s*(?:organi[sz]ation|employer|hiring company)\s*[:\-–]\s*(.+)$/im);
+  let title = field(/^\s*(?:role|title|job title|position|designation)\s*[:\-–]\s*(.+)$/im);
+  const at = t.match(/^\s*#*\s*([^\n]{3,120}?)\s+(?:at|@|-|–|\|)\s+([A-Z][^\n,|]{1,80}?)(?:\s*[,|(]|\s*$)/m);
+  if (!title && at) title = at[1]!.trim();
+  if (!company && at && !PORTALS.test(at[2]!)) company = at[2]!.trim();
+  if (!company && url) {
+    try {
+      const host = new URL(url).hostname.replace(/^www\./, "");
+      const careers = host.match(/^(?:careers|jobs)\.([^.]+)\./)?.[1] ?? host.match(/^([^.]+)\.(?:myworkdayjobs|greenhouse|lever)\./)?.[1];
+      if (careers) company = careers.charAt(0).toUpperCase() + careers.slice(1);
+      else if (!PORTALS.test(host)) company = host.split(".")[0]!.replace(/^\w/, (c) => c.toUpperCase());
+    } catch { /* not a URL */ }
+  }
+  if (!title) title = t.split("\n").map((l) => l.replace(/^#+\s*/, "").trim()).find((l) => l.length > 3 && l.length < 120 && /engineer|developer|sde|programmer|architect|analyst|lead|manager|consultant/i.test(l)) ?? "";
+  company = company.replace(/\s*\((?:www\.)?[a-z0-9.-]+\)\s*$/i, "").trim();
+  const domainInText = t.match(/\b(?:www\.)?([a-z0-9-]+\.(?:com|in|co\.in|io|ai|tech|net|org))\b/i)?.[1]?.toLowerCase();
+  const domain = domainInText && company && domainInText.includes(companySlug(company).slice(0, 4)) ? domainInText : null;
+  return { title, company, domain, is_job: !!(title || company) };
+}
+
+export function companySlug(company: string) {
+  return company.toLowerCase()
+    .replace(/&/g, "and")
+    .replace(/\b(pvt|private|ltd|limited|inc|llc|llp|corp|corporation|co|company|technologies|technology|tech|services|solutions|systems|software|labs|india|global|group|the)\b\.?/g, " ")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+async function dnsHas(name: string, type: "MX" | "A"): Promise<boolean | null> {
+  try {
+    const r = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}`, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(4000) });
+    const j = await r.json();
+    return Array.isArray(j?.Answer) && j.Answer.length > 0;
+  } catch { return null; }
+}
+
+/** Best-effort company domain without AI: slug.com / slug.in / slug.co.in that has mail (MX) records. */
+const domainCache = new Map<string, string | null>();
+export async function guessCompanyDomain(company: string): Promise<string | null> {
+  const slug = companySlug(company);
+  if (slug.length < 2) return null;
+  if (domainCache.has(slug)) return domainCache.get(slug)!;
+  let found: string | null = null;
+  for (const cand of [`${slug}.com`, `${slug}.in`, `${slug}.co.in`, `${slug}.io`]) {
+    if (await dnsHas(cand, "MX")) { found = cand; break; }
+  }
+  domainCache.set(slug, found);
+  return found;
+}
+
+/** AI when available, otherwise the heuristic. Never throws because of AI. */
+export async function extractJob(text: string, url?: string | null, hint: { title?: string | undefined; company?: string | undefined } = {}): Promise<Extracted> {
+  const ai = await geminiJson<Partial<Extracted>>(
+    `From this job posting, return JSON {"title": job title, "company": hiring company name (not LinkedIn/Naukri), "domain": the company's main website domain like "acme.com" (best guess, or null), "is_job": true if this is a single job posting}.\nURL: ${url ?? "n/a"}\n\n${text.slice(0, 6000)}`,
+  );
+  const base = heuristicExtract(text, url);
+  const title = hint.title || (typeof ai?.title === "string" && ai.title) || base.title;
+  const company = hint.company || (typeof ai?.company === "string" && ai.company) || base.company;
+  let domain = (typeof ai?.domain === "string" && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(ai.domain) ? ai.domain.toLowerCase().replace(/^www\./, "") : null) ?? base.domain;
+  if (!domain && company) domain = await guessCompanyDomain(company);
+  return { title, company, domain, is_job: ai?.is_job ?? base.is_job };
+}
+
 export async function scrapeUrl(url: string): Promise<string> {
-  const r = await gw("firecrawl", "FIRECRAWL_API_KEY", "/v2/scrape", {
-    json: { url, formats: ["markdown"], onlyMainContent: true },
-  });
+  const r = await firecrawl("/v2/scrape", { url, formats: ["markdown"], onlyMainContent: true });
   return r.markdown ?? r.data?.markdown ?? "";
 }
 
@@ -108,7 +203,13 @@ export function parseLinkedInCards(html: string): FoundJob[] {
   return out;
 }
 
-export async function linkedinJobs(keywords: string, location: string, pages = 3, warnings: string[] = [], state: { limited?: boolean } = {}): Promise<FoundJob[]> {
+/** LinkedIn's guest endpoint returns bare <li> cards; a login wall / captcha page means we were blocked. */
+export function looksBlocked(html: string): boolean {
+  if (!html.trim()) return false; // an empty page is just "no more results"
+  return !/<li[\s>]/i.test(html) && /authwall|captcha|challenge|sign in|join linkedin|security verification|<html/i.test(html);
+}
+
+export async function linkedinJobs(keywords: string, location: string, pages = 3, warnings: string[] = [], state: { limited?: boolean; blocked?: boolean } = {}): Promise<FoundJob[]> {
   const all: FoundJob[] = [];
   if (state.limited) {
     warnings.push(`LinkedIn search for “${keywords}” deferred because LinkedIn requested a cooldown; retry later. Naukri continues.`);
@@ -120,15 +221,21 @@ export async function linkedinJobs(keywords: string, location: string, pages = 3
     let html: string;
     try {
       let retried = false;
-      html = await fetchSearchText(u, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36" } }, () => { retried = true; });
+      html = await fetchSearchText(u, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36", "Accept-Language": "en-US,en;q=0.9" } }, () => { retried = true; });
       if (retried) warnings.push(`LinkedIn recovered after automatic retry for “${keywords}” (page ${p + 1}).`);
     } catch (e) {
       console.error("linkedin jobs", keywords, e);
       const limited = e instanceof SearchRequestError && e.status === 429;
       if (limited) state.limited = true;
+      else if (p === 0) state.blocked = true;
       warnings.push(limited
         ? `LinkedIn temporarily limited requests for “${keywords}” after ${e instanceof SearchRequestError ? e.attempts : 1} attempt(s); partial results kept. Retry later.`
-        : `LinkedIn could not finish the search for “${keywords}” after automatic retries; partial results kept. Try again later.`);
+        : `LinkedIn could not finish the search for “${keywords}” after automatic retries (${e instanceof SearchRequestError && e.status ? `status ${e.status}` : "connection failed"}); partial results kept.`);
+      break;
+    }
+    if (looksBlocked(html)) {
+      if (p === 0) state.blocked = true;
+      warnings.push(`LinkedIn returned an unreadable/blocked page for “${keywords}”.`);
       break;
     }
     const batch = parseLinkedInCards(html);
@@ -138,32 +245,59 @@ export async function linkedinJobs(keywords: string, location: string, pages = 3
   return all;
 }
 
+/** Backup when LinkedIn blocks this server: search LinkedIn job pages through Firecrawl (last 24 h). */
+export async function linkedinBackupJobs(keywords: string, location: string, warnings: string[] = []): Promise<FoundJob[]> {
+  try {
+    let retried = false;
+    const list = await firecrawlSearch({ query: `site:linkedin.com/jobs/view "${keywords}" ${location}`, limit: 15, tbs: "qdr:d" }, () => { retried = true; });
+    if (retried) warnings.push(`LinkedIn backup search recovered after automatic retry for “${keywords}”.`);
+    const out: FoundJob[] = [];
+    const seen = new Set<string>();
+    for (const x of list) {
+      const m = x.url?.match(/linkedin\.com\/jobs\/view\/(?:[^?#\s]*?-)?(\d{6,})/);
+      if (!m) continue;
+      const url = `https://www.linkedin.com/jobs/view/${m[1]}`;
+      if (seen.has(url) || !isWithin24h(`${x.title ?? ""} ${x.description ?? ""}`)) continue;
+      seen.add(url);
+      // Titles look like "Acme hiring Java Developer in Pune, India | LinkedIn"
+      const t = (x.title ?? "").replace(/\s*\|\s*LinkedIn.*$/i, "");
+      const hiring = t.match(/^(.+?)\s+hiring\s+(.+?)(?:\s+in\s+.+)?$/i);
+      out.push({ url, title: hiring?.[2] ?? t, company: hiring?.[1], description: x.description ?? undefined, posted_at: parsePostedAt(x.description ?? "") ?? undefined });
+    }
+    warnings.push(`LinkedIn blocked direct search for “${keywords}” — used Firecrawl backup (${out.length} listings).`);
+    return out;
+  } catch (e) {
+    warnings.push(`LinkedIn is blocked and the Firecrawl backup failed for “${keywords}”: ${(e as Error).message}`);
+    return [];
+  }
+}
+
 export async function naukriJobs(keywords: string, location: string, warnings: string[] = []): Promise<FoundJob[]> {
   try {
-    const { lov, conn } = keys("FIRECRAWL_API_KEY");
     let retried = false;
-    const text = await fetchSearchText(`${GW}/firecrawl/v2/search`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${lov}`, "X-Connection-Api-Key": conn, "Content-Type": "application/json" },
-      body: JSON.stringify({ query: `${keywords} ${location} site:naukri.com/job-listings`, limit: 8, tbs: "qdr:d" }),
-    }, () => { retried = true; });
-    const r = JSON.parse(text);
+    const list = (await firecrawlSearch({ query: `${keywords} ${location} site:naukri.com/job-listings`, limit: 8, tbs: "qdr:d" }, () => { retried = true; })) as FoundJob[];
     if (retried) warnings.push(`Naukri recovered after automatic retry for “${keywords}”.`);
-    const list: FoundJob[] = r.data?.web ?? (Array.isArray(r.data) ? r.data : []);
     return list
       .filter((x) => x.url && isWithin24h(`${x.title ?? ""} ${x.description ?? ""}`))
       .map((x) => ({ ...x, title: x.title?.replace(/\s*-\s*Naukri\.com\s*$/i, ""), posted_at: parsePostedAt(`${x.title ?? ""} ${x.description ?? ""}`, new Date(), false) ?? undefined }));
   } catch (e) {
     console.error("naukri search", e);
-    warnings.push(`Naukri could not complete the search for “${keywords}”; LinkedIn results are kept. Retry later.`);
+    const detail = e instanceof FirecrawlError ? e.message : "temporary failure";
+    warnings.push(`Naukri could not complete the search for “${keywords}” (${detail}); LinkedIn results are kept.`);
     return [];
   }
 }
 
 export async function searchJobs(keywords: string, location: string, warnings: string[] = [], onBatch?: (fresh: FoundJob[]) => Promise<void>) {
-  const linkedinState: { limited?: boolean } = {};
+  const linkedinState: { limited?: boolean; blocked?: boolean } = {};
   return searchEachKeyword(keywords, async (keyword) => {
-    const [li, nk] = await Promise.all([linkedinJobs(keyword, location, 3, warnings, linkedinState), naukriJobs(keyword, location, warnings)]);
+    const [li, nk] = await Promise.all([
+      linkedinJobs(keyword, location, 3, warnings, linkedinState).then(async (jobs) => {
+        if (jobs.length || !(linkedinState.blocked || linkedinState.limited)) return jobs;
+        return linkedinBackupJobs(keyword, location, warnings);
+      }),
+      naukriJobs(keyword, location, warnings),
+    ]);
     return [...li, ...nk];
   }, 1, onBatch);
 }
@@ -205,25 +339,18 @@ async function setApolloStatus(userId: string, status: "ok" | "invalid", error: 
     .eq("user_id", userId);
 }
 
-/** Uses the user's own pasted Apollo key when present, otherwise the connected Apollo account. */
+export class ApolloNoKey extends Error {}
+
+/** Uses the user's own pasted Apollo key (stored server-side in apollo_keys). */
 export async function apollo(userId: string, path: string, json?: unknown) {
   const admin = await adminDb();
   const { data: own } = await admin.from("apollo_keys").select("api_key").eq("user_id", userId).maybeSingle();
-  let res: Response;
-  if (own?.api_key) {
-    res = await fetch(`https://api.apollo.io${path}`, {
-      method: "POST",
-      headers: { "X-Api-Key": own.api_key, "Content-Type": "application/json", "Cache-Control": "no-cache" },
-      body: json !== undefined ? JSON.stringify(json) : null,
-    });
-  } else {
-    const { lov, conn } = keys("APOLLO_API_KEY");
-    res = await fetch(`${GW}/apollo${path}`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${lov}`, "X-Connection-Api-Key": conn, "Content-Type": "application/json" },
-      body: json !== undefined ? JSON.stringify(json) : null,
-    });
-  }
+  if (!own?.api_key) throw new ApolloNoKey("No Apollo key saved");
+  const res = await fetch(`https://api.apollo.io${path}`, {
+    method: "POST",
+    headers: { "X-Api-Key": own.api_key, "Content-Type": "application/json", "Cache-Control": "no-cache" },
+    body: json !== undefined ? JSON.stringify(json) : null,
+  });
   const text = await res.text();
   if (!res.ok) {
     let msg = text.slice(0, 300);
@@ -231,11 +358,13 @@ export async function apollo(userId: string, path: string, json?: unknown) {
       const j = JSON.parse(text);
       msg = j.error_details?.message ? `${j.error ?? ""} ${j.error_details.message}`.trim() : (j.error ?? j.message ?? msg);
     } catch {}
-    if (res.status === 401 || res.status === 403 || res.status === 422 && /api key/i.test(msg)) {
+    if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 422 && /api key/i.test(msg)) {
       const reason =
         res.status === 401
-          ? `Apollo API key is expired or invalid (${own?.api_key ? "your pasted key" : "connected account"}). Paste a new key in Settings.`
-          : `Apollo refused access: ${msg}`;
+          ? "Apollo API key is expired or invalid. Paste a new key in Search & template."
+          : res.status === 402
+            ? `Apollo: insufficient credits (402). ${msg}`.trim()
+            : `Apollo refused access: ${msg}`;
       await setApolloStatus(userId, "invalid", reason);
       throw new ApolloKeyError(reason);
     }
@@ -279,23 +408,35 @@ function htmlEscape(t: string) {
   return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** Plain-text body + HTML twin. With a tracking origin, the HTML gets an open pixel (no resume link — the resume is attached). */
-export function trackedHtml(body: string, contactId: string | null, origin: string | null, _hasResume: boolean) {
+/** Plain-text body + HTML twin. With a tracking origin, the HTML gets an open pixel and a tracked "View my resume" link. */
+export function trackedHtml(body: string, contactId: string | null, origin: string | null, hasResume: boolean) {
   let html = `<div style="font-family:Arial,sans-serif;font-size:14px">${htmlEscape(body).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1">$1</a>').replace(/\n/g, "<br>")}`;
   if (origin && contactId) {
+    if (hasResume) html += `<p style="margin-top:12px"><a href="${origin}/api/public/t/r/${contactId}">View my resume</a></p>`;
     html += `<img src="${origin}/api/public/t/o/${contactId}" width="1" height="1" alt="">`;
   }
   return html + "</div>";
 }
 
-export async function gmailSenderEmail(): Promise<string> {
-  const profile = await gw("google_mail", "GOOGLE_MAIL_API_KEY", "/gmail/v1/users/me/profile", { method: "GET" });
-  if (typeof profile.emailAddress !== "string") throw new Error("Gmail did not return a sender address. Check the Gmail connection.");
-  return resolveSenderEmail(null, profile.emailAddress);
+async function gmailLib() {
+  return import("./gmailConnections.server");
 }
 
-export async function sendGmail(to: string, subject: string, body: string, attachment?: Attachment | null, html?: string | null, preferredSender?: string | null): Promise<{ id?: string }> {
-  const sender = resolveSenderEmail(preferredSender, await gmailSenderEmail());
+/** The signed-in user's own connected Gmail address (read-only profile call). */
+export async function gmailSenderEmail(userId: string): Promise<string> {
+  return (await gmailLib()).gmailProfileEmail(userId);
+}
+
+/** Fails closed (throws) unless profile, gmail.send scope and saved sender all check out. Returns the verified address. */
+export async function requireGmailPreflight(userId: string, preferredSender: string | null | undefined): Promise<string> {
+  const p = await (await gmailLib()).gmailPreflight(userId, preferredSender);
+  if (!p.ok) throw new Error(p.reason);
+  return p.email;
+}
+
+/** Builds the RFC 2822 message (base64url) with From set to the verified sender. */
+export function buildMime(o: { from: string; to: string; subject: string; body: string; attachment?: Attachment | null; html?: string | null }) {
+  const { from, to, subject, body, attachment, html } = o;
   let mime: string;
   const textPart = (b: string) => html
     ? (() => {
@@ -330,11 +471,19 @@ export async function sendGmail(to: string, subject: string, body: string, attac
   } else {
     mime = [`To: ${to}`, `Subject: ${hdr(subject)}`, "MIME-Version: 1.0", textPart(body)].join("\r\n");
   }
-  const raw = b64(`From: ${sender}\r\n${mime}`)
+  return b64(`From: ${from}\r\n${mime}`)
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");
-  return await gw("google_mail", "GOOGLE_MAIL_API_KEY", "/gmail/v1/users/me/messages/send", { json: { raw } });
+}
+
+/**
+ * Sends one email from the user's own Gmail. `verifiedSender` must come from requireGmailPreflight.
+ * Never retried — a failed send is recorded as failed, not re-sent.
+ */
+export async function sendGmail(userId: string, verifiedSender: string, to: string, subject: string, body: string, attachment?: Attachment | null, html?: string | null): Promise<{ id?: string }> {
+  const raw = buildMime({ from: verifiedSender, to, subject, body, attachment: attachment ?? null, html: html ?? null });
+  return await (await gmailLib()).gmailFetch(userId, "/messages/send", { method: "POST", body: JSON.stringify({ raw }) });
 }
 
 /** Reads Gmail bounce notices (mailer-daemon) and marks matching sent contacts as bounced. */
@@ -342,11 +491,12 @@ export async function checkBounces(db: DB, userId: string) {
   const { data: sent } = await db.from("contacts").select("id, email, delivery_status").eq("user_id", userId).eq("send_status", "sent");
   const byEmail = new Map((sent ?? []).map((c) => [c.email.toLowerCase(), c]));
   if (!byEmail.size) return { checked: 0, bounced: 0 };
+  const g = await gmailLib();
   const q = encodeURIComponent("(from:(mailer-daemon OR postmaster) OR subject:(undeliverable OR \"delivery status notification\" OR \"not delivered\")) newer_than:60d");
-  const list = await gw("google_mail", "GOOGLE_MAIL_API_KEY", `/gmail/v1/users/me/messages?q=${q}&maxResults=100`, { method: "GET" });
+  const list = await g.gmailFetch(userId, `/messages?q=${q}&maxResults=100`, { method: "GET" });
   let bounced = 0;
   for (const m of (list.messages ?? []) as Array<{ id: string }>) {
-    const msg = await gw("google_mail", "GOOGLE_MAIL_API_KEY", `/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=X-Failed-Recipients`, { method: "GET" });
+    const msg = await g.gmailFetch(userId, `/messages/${m.id}?format=metadata&metadataHeaders=X-Failed-Recipients`, { method: "GET" });
     const failed = String((msg.payload?.headers ?? []).find((h: { name: string }) => /x-failed-recipients/i.test(h.name))?.value ?? "");
     // "Temporary problem… will retry" is not a bounce yet; only permanent failures count.
     if (/temporary problem|will retry/i.test(String(msg.snippet ?? ""))) continue;
@@ -383,7 +533,7 @@ export function sendCountStart(s: { daily_reset_at?: string | null }) {
   return s.daily_reset_at && s.daily_reset_at > day ? s.daily_reset_at : day;
 }
 
-export async function addJob(db: DB, userId: string, input: { url?: string | undefined; text?: string | undefined }, source = "manual") {
+export async function addJob(db: DB, userId: string, input: { url?: string | undefined; text?: string | undefined }, source = "manual", s?: Settings) {
   let text = input.text ?? "";
   if (input.url && !text) {
     try {
@@ -395,7 +545,8 @@ export async function addJob(db: DB, userId: string, input: { url?: string | und
   }
   if (!text.trim()) throw new Error("Could not read the job description");
   const ex = await extractJob(text, input.url);
-  if (!isJobWithinExperiencePolicy(source, ex.title, text)) throw new Error("This looks like a lead or very senior role (above SDE2 / 3–5 years) — it was not added");
+  if (isOwnCompany(ex.company, ex.domain, s?.excluded_companies)) throw new Error(`${ex.company || "This company"} is your current employer or on your excluded list — it was not added`);
+  if (!isJobWithinExperiencePolicy(source, ex.title, text, s?.max_experience_years ?? 5)) throw new Error("This looks like a lead or very senior role (above your experience cap) — it was not added");
   const { data, error } = await db
     .from("jobs")
     .upsert(
@@ -422,16 +573,17 @@ export async function fetchDailyJobs(db: DB, userId: string, s: Settings, log: s
   let added = 0, already = 0;
   // Save each keyword's jobs as soon as they are found so the dashboard can show them progressively.
   const results = await searchJobs(s.keywords, s.location, warnings, async (batch) => {
-    const r = await saveFoundJobs(db, userId, batch);
+    const r = await saveFoundJobs(db, userId, batch, s);
     added += r.added; already += r.already;
   });
   log.push(`Retrieved ${results.filter((r) => r.url.includes("linkedin.com")).length} LinkedIn and ${results.filter((r) => r.url.includes("naukri.com")).length} Naukri listings`);
+  if (!results.length && warnings.length) log.push("No listings retrieved — see the warnings below (this is not a successful empty search).");
   log.push(...new Set(warnings));
   log.push(`${already} listings already saved`);
   return added;
 }
 
-async function saveFoundJobs(db: DB, userId: string, results: FoundJob[]) {
+async function saveFoundJobs(db: DB, userId: string, results: FoundJob[], s: Settings) {
   const have = new Set<string>();
   // Long LinkedIn URLs across many keywords can exceed the read request's URL limit.
   for (let offset = 0; offset < results.length; offset += 20) {
@@ -446,12 +598,15 @@ async function saveFoundJobs(db: DB, userId: string, results: FoundJob[]) {
     await Promise.all(
       fresh.slice(i, i + 6).map(async (r) => {
         try {
-          const ex = await extractJob(`Company: ${r.company ?? ""}\nRole: ${r.title ?? ""}\n${r.description ?? ""}`, r.url);
+          // Cheap filters first, so AI / DNS lookups only run for jobs we keep.
+          if (r.company && isOwnCompany(r.company, null, s.excluded_companies)) return;
+          if (r.title && isAboveExperienceBand(r.title, `${r.title}. ${r.description ?? ""}`, s.max_experience_years)) return;
+          const ex = await extractJob(`Company: ${r.company ?? ""}\nRole: ${r.title ?? ""}\n${r.description ?? ""}`, r.url, { title: r.title, company: r.company });
           const company = r.company || ex.company;
-          if (!company || isOwnCompany(company, ex.domain)) return;
+          if (!company || isOwnCompany(company, ex.domain, s.excluded_companies)) return;
           const title = r.title || ex.title || "";
-          // Yash's band: SDE2 / 3–5 years and below — lead and above-5-years roles are never added.
-          if (isAboveExperienceBand(title, `${title}. ${r.description ?? ""}`)) return;
+          // SDE2 / up to max_experience_years (default 5) — lead and above-cap roles are never added.
+          if (isAboveExperienceBand(title, `${title}. ${r.description ?? ""}`, s.max_experience_years)) return;
           const { error } = await db.from("jobs").insert({
             user_id: userId,
             url: r.url,
@@ -600,10 +755,8 @@ export function parsePeopleResults(
 }
 
 async function linkedinPeople(company: string, titles: string[]) {
-  const r = await gw("firecrawl", "FIRECRAWL_API_KEY", "/v2/search", {
-    json: { query: `site:linkedin.com/in "${company}" ("talent acquisition" OR recruiter OR HR OR "engineering manager") India`, limit: 40 },
-  });
-  return parsePeopleResults(r.data?.web ?? [], company, titles);
+  const list = await firecrawlSearch({ query: `site:linkedin.com/in "${company}" ("talent acquisition" OR recruiter OR HR OR "engineering manager") India`, limit: 40 });
+  return parsePeopleResults(list, company, titles);
 }
 
 export async function snovContacts(userId: string, domain: string, titles: string[], max: number, company = "") {
@@ -795,29 +948,42 @@ async function findContactsAny(userId: string, domain: string, titles: string[],
     id: `internal:${c.email}`, name: c.name ?? "", first_name: c.name?.split(" ")[0] ?? "", title: c.title ?? "From your HR list",
     email: c.email, email_status: "listed",
   }));
-  if (own.length >= max) return own;
+  if (own.length >= max) return { people: own, problems: [] as string[] };
   const rest = await findContactsExternal(userId, domain, titles, max - own.length, company, listed.map((c) => c.email));
-  return [...own, ...rest.filter((r) => !own.some((o) => o.email === r.email?.toLowerCase()))];
+  return { people: [...own, ...rest.people.filter((r) => !own.some((o) => o.email === r.email?.toLowerCase()))], problems: rest.problems };
 }
+
+/** Provider failures collected during one contact search, shown to the user instead of "0 contacts". */
+export class ContactSearchError extends Error {}
 
 async function findContactsExternal(userId: string, domain: string, titles: string[], max: number, company: string, knownEmails: string[]) {
   const admin = await adminDb();
-  const { data: st } = await admin.from("outreach_settings").select("apollo_status, snov_status, hunter_status").eq("user_id", userId).maybeSingle();
-  const tryProvider = async (status: string | null | undefined, fn: () => Promise<ApolloMatch[] | null>) => {
-    if (status === "invalid") return null; // known broken (free plan / out of credits): skip, don't waste time
+  const { data: st } = await admin.from("outreach_settings").select("apollo_status, apollo_error, snov_status, snov_error, hunter_status, hunter_error").eq("user_id", userId).maybeSingle();
+  const problems: string[] = [];
+  const tryProvider = async (name: string, status: string | null | undefined, lastError: string | null | undefined, fn: () => Promise<ApolloMatch[] | null>) => {
+    if (status === "invalid") { // known broken (free plan / out of credits): skip, don't waste time
+      problems.push(`${name} skipped: ${lastError ?? "key invalid or out of credits"}`);
+      return null;
+    }
     try { return await fn(); } catch (e) {
-      if (e instanceof ApolloKeyError || e instanceof SnovKeyError || e instanceof HunterKeyError) return null;
-      console.error("provider", e); return null;
+      if (e instanceof ApolloNoKey) return null;
+      console.error("provider", name, e);
+      problems.push(`${name}: ${(e as Error).message}`);
+      return null;
     }
   };
-  const a = await tryProvider(st?.apollo_status, () => findContacts(userId, domain, titles, max));
-  if (a?.length) return a.filter((c) => isCompanyEmail(c.email, domain));
-  const s = await tryProvider(st?.snov_status, () => snovContacts(userId, domain, titles, max, company));
-  if (s?.length) return s;
-  const h = await tryProvider(st?.hunter_status, () => hunterContacts(userId, domain, titles, max));
-  if (h?.length) return h.filter((c) => isCompanyEmail(c.email, domain));
+  const a = await tryProvider("Apollo", st?.apollo_status, st?.apollo_error, () => findContacts(userId, domain, titles, max));
+  const af = (a ?? []).filter((c) => isCompanyEmail(c.email, domain));
+  if (af.length) return { people: af, problems };
+  const s = await tryProvider("Snov.io", st?.snov_status, st?.snov_error, () => snovContacts(userId, domain, titles, max, company));
+  if (s?.length) return { people: s, problems };
+  const h = await tryProvider("Hunter", st?.hunter_status, st?.hunter_error, () => hunterContacts(userId, domain, titles, max));
+  const hf = (h ?? []).filter((c) => isCompanyEmail(c.email, domain));
+  if (hf.length) return { people: hf, problems };
   // Free fallback: real HR/manager names from LinkedIn + the company's email format (learned from your list first).
-  try { return await guessContacts(domain, titles, max, company, knownEmails, userId); } catch (e) { console.error("guess contacts", e); return []; }
+  const g = await guessContacts(domain, titles, max, company, knownEmails, userId);
+  problems.push(...g.problems);
+  return { people: g.people, problems };
 }
 
 async function domainHasMail(domain: string) {
@@ -828,18 +994,21 @@ async function domainHasMail(domain: string) {
   } catch { return true; }
 }
 
-async function guessContacts(domain: string, titles: string[], max: number, company: string, knownEmails: string[] = [], userIdForGuess = ""): Promise<ApolloMatch[]> {
-  if (!(await domainHasMail(domain))) return [];
+async function guessContacts(domain: string, titles: string[], max: number, company: string, knownEmails: string[] = [], userIdForGuess = ""): Promise<{ people: ApolloMatch[]; problems: string[] }> {
+  const problems: string[] = [];
+  if (!(await domainHasMail(domain))) return { people: [], problems: [`${domain} has no mail (MX) records, so no likely emails were built`] };
   const { inferPattern, buildEmail } = await import("./emailGuess");
   const [people, examples] = await Promise.all([
-    company ? linkedinPeople(company, titles) : Promise.resolve([] as Awaited<ReturnType<typeof linkedinPeople>>),
-    gw("firecrawl", "FIRECRAWL_API_KEY", "/v2/search", { json: { query: `"@${domain}" email`, limit: 10 } })
-      .then((r) => JSON.stringify(r.data?.web ?? []).match(new RegExp(`[a-z0-9._-]+@${domain.replace(/\./g, "\\.")}`, "gi")) ?? [])
+    company
+      ? linkedinPeople(company, titles).catch((e) => { problems.push(`LinkedIn people search: ${(e as Error).message}`); return [] as Awaited<ReturnType<typeof linkedinPeople>>; })
+      : Promise.resolve([] as Awaited<ReturnType<typeof linkedinPeople>>),
+    firecrawlSearch({ query: `"@${domain}" email`, limit: 10 })
+      .then((list) => JSON.stringify(list).match(new RegExp(`[a-z0-9._-]+@${domain.replace(/\./g, "\\.")}`, "gi")) ?? [])
       .catch(() => [] as string[]),
   ]);
   const pattern = inferPattern([...knownEmails, ...examples], domain);
   const out: ApolloMatch[] = [];
-  // HR people from the user's uploaded PDF list (names, no emails) come first.
+  // HR people from the user's uploaded PDF list (names, no emails) come first — these work even when searches fail.
   const d = domain.toLowerCase().replace(/^www\./, "");
   const k = companyKey(company);
   const { data: listed } = await (await adminDb()).from("internal_people").select("name, title, linkedin_url")
@@ -854,14 +1023,19 @@ async function guessContacts(domain: string, titles: string[], max: number, comp
     if (!email || out.some((o) => o.email === email)) continue;
     out.push({ id: `guess:${email}`, name: `${p.first_name} ${p.last_name}`, first_name: p.first_name, title: p.headline, email, email_status: "guessed", linkedin_url: p.linkedin_url } as ApolloMatch);
   }
-  return out;
+  return { people: out, problems };
+}
+
+/** Never contact the current employer or an excluded company — by company name or email domain. */
+export function isExcludedContact(c: { company?: string | null; email?: string | null }, excluded: readonly string[] = []) {
+  return isOwnCompany(c.company, c.email?.split("@")[1] ?? null, excluded);
 }
 
 export async function processJob(db: DB, userId: string, jobId: string, s: Settings) {
   const { data: job } = await db.from("jobs").select("*").eq("id", jobId).eq("user_id", userId).single();
   if (!job) return 0;
-  if (isOwnCompany(job.company, job.company_domain)) {
-    await db.from("jobs").update({ status: "failed", error: "Your current company — skipped" }).eq("id", jobId);
+  if (isOwnCompany(job.company, job.company_domain, s.excluded_companies)) {
+    await db.from("jobs").update({ status: "failed", error: "Your current company or an excluded company — skipped" }).eq("id", jobId);
     return 0;
   }
   if (!job.company_domain) {
@@ -869,9 +1043,11 @@ export async function processJob(db: DB, userId: string, jobId: string, s: Setti
     return 0;
   }
   try {
-    const people = await findContactsAny(userId, job.company_domain, s.target_titles, s.contacts_per_job, job.company);
+    const { people, problems } = await findContactsAny(userId, job.company_domain, s.target_titles, s.contacts_per_job, job.company);
+    const keep = people.filter((p) => p.email && !isExcludedContact({ company: p.organization?.name ?? job.company, email: p.email }, s.excluded_companies));
+    if (!keep.length && problems.length) throw new ContactSearchError(`Contact search failed for ${job.company}: ${[...new Set(problems)].join("; ")}`);
     let n = 0;
-    for (const p of people) {
+    for (const p of keep) {
       const { error } = await db.from("contacts").insert({
         user_id: userId,
         job_id: jobId,
@@ -886,7 +1062,7 @@ export async function processJob(db: DB, userId: string, jobId: string, s: Setti
       });
       if (!error) n++; // duplicates (already contacted) are skipped by the unique key
     }
-    await db.from("jobs").update({ status: n ? "contacts_found" : "no_contacts", error: null }).eq("id", jobId);
+    await db.from("jobs").update({ status: n ? "contacts_found" : "no_contacts", error: problems.length ? `Partial: ${[...new Set(problems)].join("; ").slice(0, 480)}` : null }).eq("id", jobId);
     return n;
   } catch (e) {
     if (e instanceof ApolloKeyError || e instanceof SnovKeyError || e instanceof HunterKeyError) {
@@ -932,17 +1108,27 @@ export async function loadResume(s: Settings): Promise<Attachment | null> {
   };
 }
 
-export async function sendPending(db: DB, userId: string, s: Settings, maxThisRun = 50, origin: string | null = null, company: string | null = null) {
+export async function sentTodayCount(db: DB, userId: string, s: Settings) {
   const { count } = await db
     .from("contacts")
     .select("id", { count: "exact", head: true })
     .eq("user_id", userId)
     .eq("send_status", "sent")
     .gte("sent_at", sendCountStart(s as { daily_reset_at?: string | null }));
+  return count ?? 0;
+}
+
+/**
+ * Sends approved (or, with review off, pending) emails. Runs the Gmail preflight BEFORE claiming any contact;
+ * if it fails, this throws and nothing is claimed or sent. Company sends only send that exact company and
+ * never approve anything themselves.
+ */
+export async function sendPending(db: DB, userId: string, s: Settings, maxThisRun = 50, origin: string | null = null, company: string | null = null) {
+  const count = await sentTodayCount(db, userId, s);
   // Sending one company on purpose ignores the daily safety cap (still max per-company limit).
   const quota = company
     ? Math.max(1, Math.min(s.contacts_per_job || 15, 15))
-    : Math.min(maxThisRun, remainingQuota(s.daily_limit, count ?? 0));
+    : Math.min(maxThisRun, remainingQuota(s.daily_limit, count));
   if (!quota) return 0;
   // With review on, only emails you approved go out
   let q = db
@@ -954,22 +1140,27 @@ export async function sendPending(db: DB, userId: string, s: Settings, maxThisRu
   if (company) q = q.eq("company", company);
   // Most recently approved/found first, so the contacts you just approved go out first
   const { data: pending } = await q.order("created_at", { ascending: false }).limit(quota);
-  // Fail before claiming contacts if the user selected another Gmail account.
   if (!pending?.length) return 0;
-  resolveSenderEmail(s.sender_email, await gmailSenderEmail());
+  // Fail closed before claiming contacts: profile + gmail.send scope + saved sender must all check out.
+  const sender = await requireGmailPreflight(userId, s.sender_email);
   const attachment = await loadResume(s);
   let sent = 0;
   for (const c of (pending ?? []) as ContactWithJob[]) {
+    if (isExcludedContact(c, s.excluded_companies)) {
+      await db.from("contacts").update({ send_status: "skipped", error: "Your current company or an excluded company" }).eq("id", c.id).is("sent_at", null);
+      continue;
+    }
     // Claim the row first so two runs at once (scheduled + button) can never email the same person twice.
     const { data: claimed } = await db.from("contacts").update({ send_status: "sending" })
       .eq("id", c.id).in("send_status", sendableStatuses(s.require_approval)).is("sent_at", null).select("id");
     if (!claimed?.length) continue;
     const { subject, body } = composeEmail(s, c);
     try {
-      const r = await sendGmail(c.email, subject, body, attachment, trackedHtml(body, c.id, origin, !!attachment), s.sender_email);
+      const r = await sendGmail(userId, sender, c.email, subject, body, attachment, trackedHtml(body, c.id, origin, !!s.resume_path));
       await db.from("contacts").update({ send_status: "sent", sent_at: new Date().toISOString(), error: null, delivery_status: "sent", gmail_message_id: r?.id ?? null }).eq("id", c.id);
       sent++;
     } catch (e) {
+      // Never retried: a failed send stays failed so nobody gets a duplicate.
       await db.from("contacts").update({ send_status: "failed", error: String((e as Error).message).slice(0, 500) }).eq("id", c.id);
     }
   }
@@ -980,6 +1171,9 @@ export async function sendPending(db: DB, userId: string, s: Settings, maxThisRu
 export async function runStep(db: DB, userId: string, opts: { full?: boolean; origin?: string | null } = {}) {
   const s = await getSettings(db, userId);
   const log: string[] = [];
+  // Gmail preflight first: if it fails, jobs/contacts may still be found but nothing is sent or claimed.
+  const pre = await (await gmailLib()).gmailPreflight(userId, s.sender_email);
+  if (!pre.ok) log.push(pre.reason);
   const { count: todayJobs } = await db
     .from("jobs")
     .select("id", { count: "exact", head: true })
@@ -1015,13 +1209,20 @@ export async function runStep(db: DB, userId: string, opts: { full?: boolean; or
       if (e instanceof ApolloKeyError || e instanceof SnovKeyError || e instanceof HunterKeyError) break;
     }
   }
-  const sent = await sendPending(db, userId, s, opts.full ? 50 : 5, opts.origin ?? null);
-  log.push(`Sent ${sent} emails`);
+  if (!pre.ok) {
+    log.push("Sent 0 emails (sending paused until Gmail is fixed)");
+    return log;
+  }
+  try {
+    const sent = await sendPending(db, userId, s, opts.full ? 50 : 5, opts.origin ?? null);
+    log.push(`Sent ${sent} emails`);
+  } catch (e) {
+    log.push(`Sending stopped: ${(e as Error).message}`);
+  }
   return log;
 }
 
-/** Never reach out to Yash's current employer (Dassault Systèmes and its brands). */
-export function isOwnCompany(company?: string | null, domain?: string | null) {
-  const t = `${company ?? ""} ${domain ?? ""}`.toLowerCase();
-  return /dassault|3ds\.com|\b3dexperience\b|solidworks|\bcatia\b|\bbiovia\b|\bsimulia\b|\bmedidata\b|\benovia\b/.test(t);
+/** Never reach out to Yash's current employer (Dassault Systèmes and its brands) or user-excluded companies. */
+export function isOwnCompany(company?: string | null, domain?: string | null, excluded: readonly string[] = []) {
+  return isExcludedCompany(company, domain, excluded);
 }
