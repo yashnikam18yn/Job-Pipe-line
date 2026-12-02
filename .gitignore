@@ -38,3 +38,7 @@ dist-ssr
 .dev.vars
 tools/linkedin-local/config.json
 __pycache__/
+
+# Supabase CLI local state (contains local secrets)
+supabase/.temp/
+supabase/.branches/

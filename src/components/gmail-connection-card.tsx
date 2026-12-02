@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { completeGmailConnectFn, disconnectGmailFn, gmailOverviewFn, gmailRedirectInfoFn, startGmailConnectFn } from "@/lib/gmail.functions";
 import { channelName, classifyGoogleError, OAUTH_ACK, OAUTH_MESSAGE, type OAuthReturnMessage } from "@/lib/gmailOAuth";
@@ -52,6 +52,46 @@ export function GmailConnectionCard({ senderEmail, onChanged }: { senderEmail: s
     try { setState(await overview()); setLoadError(""); } catch (e) { setLoadError((e as Error).message); }
   }, [overview]);
   useEffect(() => { void refresh(); void redirectInfo().then(setRedirect).catch(() => {}); }, [refresh, redirectInfo]);
+
+  // Same-tab flow: the return page sends us back here with ?gmail_state=…&gmail_code=… (or gmail_error).
+  const handledReturn = useRef(false);
+  useEffect(() => {
+    if (handledReturn.current) return;
+    const q = new URLSearchParams(window.location.search);
+    const st = q.get("gmail_state");
+    if (!st) return;
+    handledReturn.current = true;
+    const code = q.get("gmail_code");
+    const err = q.get("gmail_error");
+    window.history.replaceState(null, "", window.location.pathname);
+    let expected: string | null = null;
+    try { expected = sessionStorage.getItem("gmail-oauth-state"); sessionStorage.removeItem("gmail-oauth-state"); } catch { /* private mode */ }
+    if (expected && expected !== st) { toast.error("This Gmail sign-in was started somewhere else. Click Connect my Gmail again."); return; }
+    if (err || !code) { const c = classifyGoogleError(err ?? "unknown", redirect?.redirectUri ?? undefined); toast.error(`${c.title}: ${c.fix}`, { duration: 12000 }); return; }
+    setBusy(true);
+    complete({ data: { state: st, code } })
+      .then(async (done) => {
+        toast.success(done.missingScopes.length ? `Connected ${done.email}, but some permissions were not granted — reconnect and tick every box.` : `Gmail connected: ${done.email}`);
+        await refresh();
+        await onChanged();
+      })
+      .catch((e) => toast.error((e as Error).message, { duration: 12000 }))
+      .finally(() => setBusy(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** No popup: go to Google in this tab and come back to the dashboard. Works where popups are blocked. */
+  async function connectHere() {
+    setBusy(true);
+    try {
+      const r = await start({ data: { origin: window.location.origin, loginHint: senderEmail ?? null } });
+      try { sessionStorage.setItem("gmail-oauth-state", r.state); } catch { /* private mode */ }
+      window.location.href = r.authUrl;
+    } catch (e) {
+      setBusy(false);
+      toast.error((e as Error).message, { duration: 12000 });
+    }
+  }
 
   async function connect() {
     setBusy(true);
@@ -119,6 +159,9 @@ export function GmailConnectionCard({ senderEmail, onChanged }: { senderEmail: s
       <div className="flex flex-wrap gap-2">
         <Button disabled={busy || (redirect ? !redirect.configured : false)} onClick={connect}>
           {busy ? <Loader2 className="animate-spin" /> : <Mail />} {own?.email ? "Reconnect Gmail" : "Connect my Gmail"}
+        </Button>
+        <Button variant="outline" disabled={busy || (redirect ? !redirect.configured : false)} onClick={connectHere} title="Use this if the Google popup is blocked or doesn't load">
+          {own?.email ? "Reconnect in this tab" : "Connect in this tab (no popup)"}
         </Button>
         <Button variant="outline" disabled={busy} onClick={() => void refresh()}><RotateCw /> Refresh status</Button>
         {own?.email && (

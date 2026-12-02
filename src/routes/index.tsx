@@ -69,7 +69,7 @@ function Dashboard() {
   const [busy, setBusy] = useState<string | null>(null);
   const [jobUrl, setJobUrl] = useState("");
   const [jobText, setJobText] = useState("");
-  const [tab, setTab] = useState("review");
+  const [tab, setTab] = useState(() => (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("gmail_state") ? "settings" : "review"));
   const [runLog, setRunLog] = useState<string[]>([]);
   type Bulk = { ids: string[]; done: number; total: number; found: number; current: string; startCredits: number | null; credits: number | null; running: boolean; note?: string | undefined };
   const BULK_KEY = "find-all-contacts-run";
@@ -805,13 +805,13 @@ type KeyStatus = { status: string; error: string | null; checkedAt: string | nul
 
 function KeyStatusLine({ s }: { s: KeyStatus }) {
   return (
-    <p className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
       {s.status === "ok" && <Badge className="bg-success text-success-foreground">working</Badge>}
       {s.status === "invalid" && <Badge variant="destructive">needs a new key</Badge>}
       {s.status === "unknown" && <Badge variant="outline">not checked yet</Badge>}
       {s.error && <span className="text-destructive">{s.error} — paste a new key below.</span>}
       {s.checkedAt && <span className="text-muted-foreground">checked {new Date(s.checkedAt).toLocaleString()}</span>}
-    </p>
+    </div>
   );
 }
 

@@ -33,7 +33,16 @@ export function renderOAuthReturnPage(o: { state: string | null; code: string | 
     try { bc && bc.postMessage(payload); } catch {}
   };
   send(); const t = setInterval(() => { if (acked) clearInterval(t); else send(); }, 1000);
-  setTimeout(() => { if (!acked) { clearInterval(t); status.textContent = "The dashboard did not respond. Keep the dashboard tab open, then click Connect my Gmail again."; } }, 30000);
+  // Same-tab flow (or no dashboard listening): hand the one-time code back to the dashboard in this tab.
+  const backHere = () => {
+    if (acked) return; acked = true; clearInterval(t);
+    const q = new URLSearchParams({ gmail_state: payload.state || "" });
+    if (payload.code) q.set("gmail_code", payload.code); else q.set("gmail_error", payload.error || "unknown");
+    status.textContent = "Returning to your dashboard…";
+    window.location.replace(target + "/?" + q.toString());
+  };
+  setTimeout(() => { if (!acked && (!window.opener || window.opener.closed)) backHere(); }, 2500);
+  setTimeout(() => { if (!acked) backHere(); }, 15000);
 })();
 </script>`
     : "";
