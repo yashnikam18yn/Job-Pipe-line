@@ -166,6 +166,8 @@ function Dashboard() {
   const [preflight, setPreflight] = useState<{ ok: boolean; reason?: string; email: string | null } | null>(null);
   const refreshPreflight = useCallback(() => { void sendingAuth().then((p) => setPreflight(p as never)).catch((e) => setPreflight({ ok: false, reason: (e as Error).message, email: null })); }, [sendingAuth]);
   useEffect(() => { if (userId) refreshPreflight(); }, [userId, refreshPreflight]);
+  // Re-check sending readiness whenever you switch tabs (e.g. right after connecting Gmail).
+  useEffect(() => { if (userId) refreshPreflight(); }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -524,6 +526,14 @@ function Dashboard() {
         </TabsContent>
 
         <TabsContent value="contacts" className="mt-4 space-y-4">
+          {preflight && !preflight.ok && (
+            <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm">
+              <AlertTriangle className="size-4 shrink-0 text-destructive" />
+              <span className="min-w-0 flex-1">Send buttons are off until Gmail is ready: {preflight.reason}</span>
+              <Button size="sm" onClick={() => setTab("settings")}>Connect Gmail</Button>
+              <Button size="sm" variant="ghost" onClick={refreshPreflight}><RotateCw /> Re-check</Button>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             {Object.entries(
               contacts.filter((c) => !c.sent_at && c.company && (settings.require_approval ? c.send_status === "approved" : ["approved", "pending"].includes(c.send_status)))
