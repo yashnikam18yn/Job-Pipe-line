@@ -26,6 +26,18 @@ function AuthPage() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // Local single-user mode (VITE_LOCAL_AUTO_LOGIN, localhost only): sign in automatically, no form.
+  const autoLogin = typeof window !== "undefined"
+    && import.meta.env["VITE_LOCAL_AUTO_LOGIN"] === "true"
+    && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(window.location.hostname)
+    && !!import.meta.env["VITE_LOCAL_LOGIN_EMAIL"] && !!import.meta.env["VITE_LOCAL_LOGIN_PASSWORD"];
+  const [autoError, setAutoError] = useState("");
+  useEffect(() => {
+    if (!autoLogin) return;
+    supabase.auth.signInWithPassword({ email: String(import.meta.env["VITE_LOCAL_LOGIN_EMAIL"]), password: String(import.meta.env["VITE_LOCAL_LOGIN_PASSWORD"]) })
+      .then(({ error }) => { if (error) setAutoError(error.message); else nav({ to: "/" }); });
+  }, [autoLogin, nav]);
+
   useEffect(() => {
     // A password-reset link lands here with a recovery session; show the "new password" form instead of redirecting.
     const recovering = typeof window !== "undefined" && /type=recovery/.test(window.location.hash + window.location.search);
@@ -70,9 +82,18 @@ function AuthPage() {
   const heading = { in: "Welcome back", up: "Create account", forgot: "Reset your password", reset: "Choose a new password" }[mode];
   const cta = { in: "Sign in", up: "Sign up", forgot: "Send reset link", reset: "Save new password" }[mode];
 
+  if (autoLogin && !autoError) {
+    return (
+      <main className="flex min-h-screen items-center justify-center px-4">
+        <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" /> Opening your dashboard…</p>
+      </main>
+    );
+  }
+
   return (
     <main className="flex min-h-screen items-center justify-center px-4">
       <div className="card-elevated w-full max-w-sm p-8">
+        {autoError && <p role="alert" className="mb-4 text-sm text-destructive">Automatic local sign-in failed: {autoError}</p>}
         <p className="label-mono">Role Radar Outreach</p>
         <h1 className="mt-2 text-2xl font-semibold">{heading}</h1>
         <form onSubmit={submit} className="mt-6 space-y-4">
