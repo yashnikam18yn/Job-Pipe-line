@@ -1002,19 +1002,39 @@ async function findContactsAny(userId: string, domain: string, titles: string[],
 /** Provider failures collected during one contact search, shown to the user instead of "0 contacts". */
 export class ContactSearchError extends Error {}
 
+/** Turns a provider's long error into one short, actionable line. */
+export function shortProviderReason(name: string, msg: string | null | undefined): string {
+  const m = (msg ?? "").toLowerCase();
+  if (/not included in your free plan|free plan|upgrade your plan/.test(m)) return `${name}: free plan can't search people`;
+  if (/402|credit|balance/.test(m)) return `${name}: out of credits`;
+  if (/401|invalid|expired/.test(m)) return `${name}: key invalid or expired — paste a new key`;
+  if (/firecrawl_api_key is not set/.test(m)) return "LinkedIn HR search: FIRECRAWL_API_KEY not set";
+  if (/firecrawl/.test(m) && /402/.test(m)) return "LinkedIn HR search: Firecrawl out of credits";
+  return `${name}: ${(msg ?? "failed").slice(0, 120)}`;
+}
+
+/** What to do when no source could produce names. */
+export function contactSearchAdvice(problems: string[]): string {
+  const p = problems.join(" ").toLowerCase();
+  const tips: string[] = [];
+  if (/firecrawl_api_key not set|firecrawl out of credits/.test(p)) tips.push("add a free Firecrawl key (firecrawl.dev) for LinkedIn HR names");
+  if (!/hunter/.test(p)) tips.push("or add a free Hunter.io key (real, verified emails)");
+  return tips.length ? ` Fix: ${tips.join(", ")}.` : "";
+}
+
 async function findContactsExternal(userId: string, domain: string, titles: string[], max: number, company: string, knownEmails: string[]) {
   const admin = await adminDb();
   const { data: st } = await admin.from("outreach_settings").select("apollo_status, apollo_error, snov_status, snov_error, hunter_status, hunter_error").eq("user_id", userId).maybeSingle();
   const problems: string[] = [];
   const tryProvider = async (name: string, status: string | null | undefined, lastError: string | null | undefined, fn: () => Promise<ApolloMatch[] | null>) => {
     if (status === "invalid") { // known broken (free plan / out of credits): skip, don't waste time
-      problems.push(`${name} skipped: ${lastError ?? "key invalid or out of credits"}`);
+      problems.push(shortProviderReason(name, lastError ?? "key invalid or out of credits"));
       return null;
     }
     try { return await fn(); } catch (e) {
       if (e instanceof ApolloNoKey) return null;
       console.error("provider", name, e);
-      problems.push(`${name}: ${(e as Error).message}`);
+      problems.push(shortProviderReason(name, (e as Error).message));
       return null;
     }
   };
@@ -1055,7 +1075,7 @@ async function guessContacts(domain: string, titles: string[], max: number, comp
   const { buildEmail, chooseFormat, learnFormats } = await import("./emailGuess");
   const [people, examples] = await Promise.all([
     company
-      ? linkedinPeople(company, titles).catch((e) => { problems.push(`LinkedIn people search: ${(e as Error).message}`); return [] as Awaited<ReturnType<typeof linkedinPeople>>; })
+      ? linkedinPeople(company, titles).catch((e) => { problems.push(shortProviderReason("LinkedIn HR search", (e as Error).message)); return [] as Awaited<ReturnType<typeof linkedinPeople>>; })
       : Promise.resolve([] as Awaited<ReturnType<typeof linkedinPeople>>),
     firecrawlSearch({ query: `"@${domain}" email`, limit: 10 })
       .then((list) => JSON.stringify(list).match(new RegExp(`[a-z0-9._-]+@${domain.replace(/\./g, "\\.")}`, "gi")) ?? [])
@@ -1103,7 +1123,7 @@ export async function processJob(db: DB, userId: string, jobId: string, s: Setti
   try {
     const { people, problems } = await findContactsAny(userId, job.company_domain, s.target_titles, s.contacts_per_job, job.company);
     const keep = people.filter((p) => p.email && !isExcludedContact({ company: p.organization?.name ?? job.company, email: p.email }, s.excluded_companies));
-    if (!keep.length && problems.length) throw new ContactSearchError(`Contact search failed for ${job.company}: ${[...new Set(problems)].join("; ")}`);
+    if (!keep.length && problems.length) throw new ContactSearchError(`No HR names found for ${job.company} — ${[...new Set(problems)].join("; ")}.${contactSearchAdvice(problems)}`);
     let n = 0;
     for (const p of keep) {
       const { error } = await db.from("contacts").insert({

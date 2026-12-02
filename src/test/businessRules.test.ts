@@ -186,7 +186,8 @@ describe("contact search failures are visible", () => {
     const db = fakeSupabase((c) => (c.table === "jobs" && c.ops.some((o) => o.method === "single") ? { data: { id: "j1", company: "Acme", company_domain: "acme.com" } } : {}));
     await expect(processJob(db.client, "u1", "j1", settings)).rejects.toBeInstanceOf(ContactSearchError);
     const msg = JSON.stringify(db.calls.flatMap((c) => c.ops));
-    expect(msg).toContain("insufficient credits");
+    expect(msg).toContain("Apollo: out of credits");
+    expect(msg).toContain("Firecrawl");
     expect(msg).toContain('"status":"failed"');
   });
 });
