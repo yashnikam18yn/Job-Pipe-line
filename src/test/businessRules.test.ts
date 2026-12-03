@@ -243,3 +243,18 @@ describe("no broken links in outgoing emails", () => {
     expect(html).toContain("https://roleradar.example.com/api/public/t/r/c1");
   });
 });
+
+describe("manual job extraction without AI", () => {
+  it("uses the page heading, title and site name (Roche careers page)", () => {
+    const text = "Page title: Java Full Stack Developer in Pune, Mahārāshtra, India | Information Technology at Roche\nSite: Roche\n\n**Important Notice:** Beware of Recruitment Scams!\n- [UX/UI Engineer Submission Data | Pharma R&D](https://x)\n# Java Full Stack Developer\nLocation Pune";
+    expect(heuristicExtract(text, "https://careers.roche.com/global/en/job/ROCH123/Java-Full-Stack-Developer?utm_source=linkedin"))
+      .toMatchObject({ title: "Java Full Stack Developer", company: "Roche", domain: "roche.com" });
+  });
+  it("reads the company from a job-board link, not from a dash in the title", () => {
+    expect(heuristicExtract("# Software Engineer - Core Java, AI\nIndia - Pune", "https://job-boards.eu.greenhouse.io/nice/jobs/5044592101"))
+      .toMatchObject({ title: "Software Engineer - Core Java, AI", company: "Nice" });
+  });
+  it("falls back to the job title in the link", () => {
+    expect(heuristicExtract("Apply now", "https://careers.acme.com/job/123/Java-Backend-Developer").title).toBe("Java Backend Developer");
+  });
+});

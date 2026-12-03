@@ -95,27 +95,63 @@ export async function geminiJson<T>(prompt: string, env: Record<string, string |
 
 const PORTALS = /\b(linkedin|naukri|indeed|glassdoor|monster|foundit|instahyre|cutshort|wellfound|angel\.co|iimjobs|hirist|shine)\b/i;
 
-/** Non-AI extraction: reads "Role at Company" / "Company: X" style text and guesses the company domain. */
+/** Non-AI extraction. Order of trust: explicit fields, the page's main heading, the page title, the site name, the URL. */
 export function heuristicExtract(text: string, url?: string | null): Extracted {
   const t = text.replace(/\r/g, "");
-  const field = (re: RegExp) => t.match(re)?.[1]?.trim().replace(/\s+/g, " ") ?? "";
-  let company = field(/^\s*company\s*[:\-–]\s*(.+)$/im) || field(/^\s*(?:organi[sz]ation|employer|hiring company)\s*[:\-–]\s*(.+)$/im);
+  const clean = (v: string | undefined | null) => (v ?? "").replace(/\*\*|__|`/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\s+/g, " ").trim();
+  const field = (re: RegExp) => clean(t.match(re)?.[1]);
+  const pageTitle = field(/^Page title:\s*(.+)$/im);
+  const site = field(/^Site:\s*(.+)$/im);
+
+  // Title
   let title = field(/^\s*(?:role|title|job title|position|designation)\s*[:\-–]\s*(.+)$/im);
-  const at = t.match(/^\s*#*\s*([^\n]{3,120}?)\s+(?:at|@|-|–|\|)\s+([A-Z][^\n,|]{1,80}?)(?:\s*[,|(]|\s*$)/m);
-  if (!title && at) title = at[1]!.trim();
-  if (!company && at && !PORTALS.test(at[2]!)) company = at[2]!.trim();
-  if (!company && url) {
-    try {
-      const host = new URL(url).hostname.replace(/^www\./, "");
-      const careers = host.match(/^(?:careers|jobs)\.([^.]+)\./)?.[1] ?? host.match(/^([^.]+)\.(?:myworkdayjobs|greenhouse|lever)\./)?.[1];
-      if (careers) company = careers.charAt(0).toUpperCase() + careers.slice(1);
-      else if (!PORTALS.test(host)) company = host.split(".")[0]!.replace(/^\w/, (c) => c.toUpperCase());
-    } catch { /* not a URL */ }
+  if (!title) title = clean(t.match(/^#\s+(.{3,120})$/m)?.[1]); // first markdown H1
+  if (!title && pageTitle) title = clean(pageTitle.split(/\s+\|\s+|\s+in\s+(?=[A-Z])|\s+-\s+(?=[A-Z][a-z]+\s+(?:Careers|Jobs)\b)/)[0]);
+  // "Role at Company" / "Role @ Company" only — a dash inside a title ("Engineer - Core Java") is not a company.
+  const at = t.match(/^\s*#*\s*([^\n]{3,120}?)\s+(?:at|@)\s+([A-Z][^\n,|]{1,80}?)(?:\s*[,|(]|\s*$)/m);
+  if (!title && at && !/^\s*[-*]\s*\[/.test(at[0])) title = clean(at[1]);
+  if (!title && url) {
+    // Slug like /Java-Full-Stack-Developer
+    const slug = (() => { try { return new URL(url).pathname.split("/").filter(Boolean).pop() ?? ""; } catch { return ""; } })();
+    if (/[a-z]+-[a-z]+/i.test(slug) && /engineer|developer|sde|programmer|analyst|consultant|architect|lead|manager/i.test(slug)) title = slug.replace(/[-_]+/g, " ");
   }
-  if (!title) title = t.split("\n").map((l) => l.replace(/^#+\s*/, "").trim()).find((l) => l.length > 3 && l.length < 120 && /engineer|developer|sde|programmer|architect|analyst|lead|manager|consultant/i.test(l)) ?? "";
+  if (!title) {
+    title = t.split("\n").map((l) => l.trim()).filter((l) => !/^[-*]\s*\[/.test(l) && !/^!\[/.test(l))
+      .map((l) => clean(l.replace(/^#+\s*/, "")))
+      .find((l) => l.length > 3 && l.length < 120 && /engineer|developer|sde|programmer|architect|analyst|lead|manager|consultant/i.test(l)) ?? "";
+  }
+
+  // Company
+  let company = field(/^\s*company\s*[:\-–]\s*(.+)$/im) || field(/^\s*(?:organi[sz]ation|employer|hiring company)\s*[:\-–]\s*(.+)$/im);
+  if (!company && site && !PORTALS.test(site)) company = site;
+  if (!company && pageTitle) {
+    const m = pageTitle.match(/\bat\s+([A-Z][\w&.' -]{1,60})\s*$/);
+    if (m && !PORTALS.test(m[1]!)) company = clean(m[1]);
+  }
+  let host = "";
+  try { host = url ? new URL(url).hostname.replace(/^www\./, "").toLowerCase() : ""; } catch { /* not a URL */ }
+  const careers = host.match(/^(?:careers|jobs|career)\.([^.]+)\./)?.[1] ?? host.match(/^([^.]+)\.(?:myworkdayjobs|greenhouse|lever|eightfold)\./)?.[1];
+  if (!company && careers) company = careers.charAt(0).toUpperCase() + careers.slice(1);
+  // Job-board links name the company in the path: job-boards.greenhouse.io/nice, jobs.lever.co/razorpay, jobs.ashbyhq.com/zepto
+  if (!company && url) {
+    const board = url.match(/(?:greenhouse\.io|lever\.co|ashbyhq\.com)\/([a-z0-9][a-z0-9_-]{1,40})(?:\/|$|\?)/i)?.[1];
+    if (board && !/^(embed|jobs|job|v\d)$/i.test(board)) company = board.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  if (!company && at && !PORTALS.test(at[2]!)) company = clean(at[2]);
+  if (!company && host && !PORTALS.test(host) && !/greenhouse|lever|ashby|workday|eightfold|smartrecruiters|icims|taleo/.test(host)) {
+    const base = host.split(".")[0]!;
+    company = base.charAt(0).toUpperCase() + base.slice(1);
+  }
   company = company.replace(/\s*\((?:www\.)?[a-z0-9.-]+\)\s*$/i, "").trim();
-  const domainInText = t.match(/\b(?:www\.)?([a-z0-9-]+\.(?:com|in|co\.in|io|ai|tech|net|org))\b/i)?.[1]?.toLowerCase();
-  const domain = domainInText && company && domainInText.includes(companySlug(company).slice(0, 4)) ? domainInText : null;
+
+  // Domain: careers.roche.com -> roche.com; otherwise a domain in the text that matches the company.
+  let domain: string | null = null;
+  const careersHost = host.match(/^(?:careers|jobs|career)\.(.+)$/)?.[1];
+  if (careersHost && company && careersHost.includes(companySlug(company).slice(0, 4))) domain = careersHost;
+  if (!domain) {
+    const inText = t.match(/\b(?:www\.)?([a-z0-9-]+\.(?:com|in|co\.in|io|ai|tech|net|org))\b/i)?.[1]?.toLowerCase();
+    if (inText && company && inText.includes(companySlug(company).slice(0, 4))) domain = inText;
+  }
   return { title, company, domain, is_job: !!(title || company) };
 }
 
@@ -163,7 +199,11 @@ export async function extractJob(text: string, url?: string | null, hint: { titl
 
 export async function scrapeUrl(url: string): Promise<string> {
   const r = await firecrawl("/v2/scrape", { url, formats: ["markdown"], onlyMainContent: true });
-  return r.markdown ?? r.data?.markdown ?? "";
+  const d = r.data ?? r;
+  const md: string = d.markdown ?? "";
+  // Keep the page's own title and site name: they name the job and company more reliably than body text.
+  const head = [d.metadata?.ogTitle || d.metadata?.title ? `Page title: ${d.metadata.ogTitle || d.metadata.title}` : "", d.metadata?.ogSiteName ? `Site: ${d.metadata.ogSiteName}` : ""].filter(Boolean).join("\n");
+  return md ? (head ? `${head}\n\n${md}` : md) : "";
 }
 
 /** Firecrawl refuses some sites (e.g. LinkedIn 403). Fall back to a plain fetch. */
